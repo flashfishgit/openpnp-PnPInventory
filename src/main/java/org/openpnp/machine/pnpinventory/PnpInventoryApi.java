@@ -17,14 +17,20 @@ import java.util.Set;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 
 /** REST transport for the public /api/v1 contract. Never sends hardware commands directly. */
 final class PnpInventoryApi {
+    private static final String DUPLICATE_OPERATION_ID = "DUPLICATE_OPERATION_ID";
+
     static final class HttpFailure extends IOException {
         final int status;
-        HttpFailure(int status, String message) {
+        final boolean duplicateOperationId;
+
+        HttpFailure(int status, String message, boolean duplicateOperationId) {
             super(message);
             this.status = status;
+            this.duplicateOperationId = duplicateOperationId;
         }
     }
 
@@ -51,7 +57,20 @@ final class PnpInventoryApi {
         return base.toString();
     }
 
+    static final class Response {
+        final JsonObject body;
+        final String etag;
+        Response(JsonObject body, String etag) {
+            this.body = body;
+            this.etag = etag;
+        }
+    }
+
     JsonObject request(String method, String path, JsonObject body) throws Exception {
+        return exchange(method, path, body, null).body;
+    }
+
+    Response exchange(String method, String path, JsonObject body, String etag) throws Exception {
         // Log route categories only: session IDs, query values and payloads are private.
         String route = path.split("[/?]", 2)[0].replaceAll("[^a-zA-Z0-9-]", "_");
         String context = "PnPInventory " + method + " " + route;
@@ -60,6 +79,7 @@ final class PnpInventoryApi {
         try {
             HttpRequest.Builder request = HttpRequest.newBuilder(base.resolve(path))
                     .timeout(Duration.ofMillis(timeout)).header("Accept", "application/json");
+            if (etag != null) { request.header("If-Match", etag); }
             if (token != null && !token.isEmpty()) {
                 request.header("Authorization", "Bearer " + token);
             }
@@ -77,17 +97,22 @@ final class PnpInventoryApi {
                     (System.nanoTime() - started) / 1_000_000);
             if (status < 200 || status >= 300) {
                 // Never include remote response bodies: these may echo credentials.
-                throw new HttpFailure(status, context + " returned HTTP " + status + ". " + guidance(status));
+                boolean duplicateOperationId = "POST".equals(method) && "operations".equals(path)
+                        && isDuplicateOperationId(response);
+                throw new HttpFailure(status, context + " returned HTTP " + status + ". "
+                        + (duplicateOperationId ? "The backend rejected a duplicate operation UUID."
+                                : guidance(status) + (route.equals("sessions") ? "" : problemSummary(response, token))),
+                        duplicateOperationId);
             }
             if (status == 204 && "DELETE".equals(method)) {
-                return new JsonObject();
+                return new Response(new JsonObject(), response.headers().firstValue("ETag").orElse(null));
             }
             try {
                 JsonElement parsed = new JsonParser().parse(response.body());
                 if (!parsed.isJsonObject()) {
                     throw new IllegalStateException();
                 }
-                return parsed.getAsJsonObject();
+                return new Response(parsed.getAsJsonObject(), response.headers().firstValue("ETag").orElse(null));
             }
             catch (RuntimeException e) {
                 throw new IOException(context + " returned an empty or invalid JSON object. Check the backend API version.");
@@ -122,8 +147,65 @@ final class PnpInventoryApi {
         }
     }
 
+    private static boolean isDuplicateOperationId(HttpResponse<String> response) {
+        if (response.statusCode() != 409 || !isProblemResponse(response)) { return false; }
+        try {
+            JsonObject problem = new JsonParser().parse(response.body()).getAsJsonObject();
+            return new JsonPrimitive(DUPLICATE_OPERATION_ID).equals(problem.get("code"))
+                    && new JsonPrimitive(409).equals(problem.get("status"));
+        }
+        catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static boolean isProblemResponse(HttpResponse<String> response) {
+        String mediaType = response.headers().firstValue("Content-Type").orElse("");
+        return mediaType.split(";", 2)[0].trim().equalsIgnoreCase("application/problem+json");
+    }
+
+    String operationErrorCode(JsonObject operation) {
+        JsonElement error = operation.get("error");
+        if (error == null || !error.isJsonObject()) { return ""; }
+        JsonElement code = error.getAsJsonObject().get("code");
+        if (code == null || !code.isJsonPrimitive() || !code.getAsJsonPrimitive().isString()) { return ""; }
+        String value = code.getAsString();
+        return value.matches("[A-Z][A-Z0-9_]{1,63}") && (token == null || token.isEmpty() || !value.contains(token))
+                ? " Backend error code " + value + "." : "";
+    }
+
+    /** RFC 9457 diagnostics: never echo arbitrary backend text or authentication responses. */
+    private static String problemSummary(HttpResponse<String> response, String token) {
+        StringBuilder summary = new StringBuilder();
+        String retry = response.headers().firstValue("Retry-After").orElse("");
+        if (response.statusCode() == 429 && retry.matches("[0-9]{1,9}")) {
+            summary.append(" Retry after ").append(retry).append(" seconds.");
+        }
+        if (!isProblemResponse(response)) {
+            return summary.toString();
+        }
+        try {
+            JsonObject problem = new JsonParser().parse(response.body()).getAsJsonObject();
+            if (integer(problem, "status") != response.statusCode()) { return summary.toString(); }
+            String code = required(problem, "code");
+            if (java.util.Arrays.asList("VALIDATION_FAILED", "SNAPSHOT_EXPIRED", "CURSOR_EXPIRED").contains(code)) {
+                summary.append(" Problem: ").append(code).append('.');
+            }
+            String request = required(problem, "requestId");
+            if (request.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+                    && !request.equals(token)) {
+                summary.append(" Backend request: ").append(request).append('.');
+            }
+        }
+        catch (RuntimeException | IOException ignored) {
+            // Malformed problem details never hide the original HTTP failure.
+        }
+        return summary.toString();
+    }
+
     private static String guidance(int status) {
         switch (status) {
+            case 413: return "Snapshot exceeds the backend size limit. Reduce the export or increase the server limit.";
             case 400: case 422: return "The backend rejected the request data. Check configuration and API compatibility.";
             case 401: return "Use Log in in the actuator settings.";
             case 403: return "The account is not permitted to perform this action. Check backend permissions.";
@@ -137,6 +219,13 @@ final class PnpInventoryApi {
                 }
                 return status >= 500 ? "Backend service failed. Check backend diagnostics before retrying."
                         : "Request rejected. Check backend diagnostics and API compatibility.";
+        }
+    }
+
+    /** Hardware success does not imply a stock movement in the v0.15 contract. */
+    static void validateFeedResult(JsonObject operation, JsonObject request) throws IOException {
+        if (!"feeder.feed".equals(required(operation, "type"))) {
+            throw new IOException("Backend returned a different operation type; saved feed retained.");
         }
     }
 
@@ -201,9 +290,8 @@ final class PnpInventoryApi {
     }
 
     JsonObject findSlot(int slot, String busId) throws Exception {
-        String filter = "feeders?limit=200" + (busId.isEmpty() ? "" : "&busId=" + segment(busId));
+        String filter = "feeders" + (busId.isEmpty() ? "" : "?busId=" + segment(busId));
         String path = filter;
-        Set<String> seen = new HashSet<>();
         JsonObject found = null;
         do {
             JsonObject page = request("GET", path, null);
@@ -219,21 +307,17 @@ final class PnpInventoryApi {
                     found = feeder;
                 }
             }
-            JsonElement cursor = page.get("nextCursor");
-            if (cursor == null || cursor.isJsonNull()) {
-                break;
+            if (page.has("nextCursor") && !page.get("nextCursor").isJsonNull()) {
+                throw new IOException("Unexpected pagination in backend v0.15 feeder list.");
             }
-            if (!seen.add(required(page, "nextCursor"))) {
-                throw new IOException("PnPInventory returned a repeated pagination cursor.");
-            }
-            path = filter + "&cursor=" + segment(required(page, "nextCursor"));
+            break;
         } while (true);
         if (found == null) {
             throw new IOException("No feeder found at slot " + slot);
         }
-        if (!bool(found, "online") || !bool(found, "enabled")
+        if (!bool(found, "enabled")
                 || !"ready".equals(required(found, "commissioningState"))) {
-            throw new IOException("Feeder at slot " + slot + " is offline, disabled, or not commissioned.");
+            throw new IOException("Feeder at slot " + slot + " is disabled or not commissioned.");
         }
         return found;
     }

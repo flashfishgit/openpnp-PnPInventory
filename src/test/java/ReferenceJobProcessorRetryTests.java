@@ -407,6 +407,80 @@ public class ReferenceJobProcessorRetryTests {
         assertEquals(0, existing.feedCount);
     }
 
+    @Test
+    public void externalConsumptionFailureInterruptsDeferredJobAndResumesWithoutAnotherPick() throws Exception {
+        Configuration.initialize();
+        Machine machine = new MachineBuilder().head("H1").nozzleTip("NT1").nozzle("N1", "NT1")
+                .topCamera("TOP").bottomCamera("BOTTOM").build();
+        Job job = new JobBuilder().board("B1", 10, 10, 10, -10).packag("R0402", "NT1")
+                .part("R0402-1k", "R0402").feeder("F1", "R0402-1k", 100, 20, -5, 0)
+                .placement("R1", "R0402-1k", 10, 10, 0).build();
+        job.setErrorHandling(Job.ErrorHandling.Defer);
+        Feeder original = machine.getFeederByName("F1");
+        AccountingTestFeeder replacement = new AccountingTestFeeder();
+        replacement.setName("Inventory strip");
+        replacement.setPart(original.getPart());
+        replacement.setPartCount(5);
+        replacement.setEnabled(true);
+        original.setEnabled(false);
+        machine.addFeeder(replacement);
+        machine.setEnabled(true);
+        machine.home();
+        PnpJobProcessor processor = machine.getPnpJobProcessor();
+        processor.initialize(job);
+        int failures = 0;
+        boolean finished = false;
+        for (int i = 0; i < 100; i++) {
+            try {
+                if (!processor.next()) {
+                    finished = true;
+                    break;
+                }
+            }
+            catch (org.openpnp.spi.JobProcessor.JobProcessorException e) {
+                assertTrue(e.isInterrupting());
+                assertTrue(e.getMessage().contains("notification unavailable"));
+                failures++;
+            }
+        }
+        assertTrue(finished);
+        assertEquals(1, failures);
+        assertEquals(1, replacement.feedCount);
+        assertEquals(1, replacement.prepared);
+        assertEquals(1, replacement.notified);
+        assertEquals(1, ((TestNozzle) machine.getHeadByName("H1").getNozzleByName("N1")).getPickCount());
+    }
+
+    public static class AccountingTestFeeder extends TestFeeder implements org.openpnp.machine.pnpinventory.PnpInventoryPassiveFeeder {
+        int prepared;
+        int notified;
+        boolean saved;
+        boolean consumed;
+        boolean fail = true;
+        final org.openpnp.machine.pnpinventory.PnpInventoryConsumption accounting = new org.openpnp.machine.pnpinventory.PnpInventoryConsumption() {
+            @Override public void preflight(Job job) { }
+            @Override public boolean pending() { return saved; }
+            @Override public void beforePick(Job job, String board, String placement) {
+                assertFalse(saved);
+                prepared++;
+                saved = true;
+            }
+            @Override public void picked() { consumed = true; }
+            @Override public void notPicked() { saved = false; }
+            @Override public void flush() throws Exception {
+                if (!saved) { return; }
+                assertTrue(consumed);
+                if (fail) {
+                    fail = false;
+                    throw new java.io.IOException("notification unavailable");
+                }
+                notified++;
+                saved = false;
+            }
+        };
+        @Override public org.openpnp.machine.pnpinventory.PnpInventoryConsumption getInventoryConsumption() { return accounting; }
+    }
+
     static void runJob(Machine machine, Job job) throws Exception {
         machine.setEnabled(true);
         machine.home();

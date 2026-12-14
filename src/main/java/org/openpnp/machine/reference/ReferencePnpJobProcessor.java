@@ -36,6 +36,9 @@ import org.openpnp.Translations;
 import org.openpnp.gui.JobPanel;
 import org.openpnp.gui.MainFrame;
 import org.openpnp.machine.pnpinventory.PnpInventorySlotFeeder;
+import org.openpnp.machine.pnpinventory.PnpInventoryActuator.ResolvedFeedException;
+import org.openpnp.machine.pnpinventory.PnpInventoryPassiveFeeder;
+import org.openpnp.machine.pnpinventory.PnpInventoryConsumption;
 import org.openpnp.gui.support.Wizard;
 import org.openpnp.machine.reference.vision.AbstractPartAlignment;
 import org.openpnp.machine.reference.wizards.ReferencePnpJobProcessorConfigurationWizard;
@@ -186,13 +189,14 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
         }
         this.job = job;
         for (Feeder feeder : Configuration.get().getMachine().getFeeders()) {
+            org.openpnp.machine.pnpinventory.PnpInventoryActuator actuator = null;
             if (feeder instanceof PnpInventorySlotFeeder) {
-                org.openpnp.machine.pnpinventory.PnpInventoryActuator actuator =
-                        ((PnpInventorySlotFeeder) feeder).getInventoryActuator();
-                if (actuator != null) {
-                    actuator.resetJobContext();
-                }
+                actuator = ((PnpInventorySlotFeeder) feeder).getInventoryActuator();
             }
+            else if (feeder instanceof PnpInventoryPassiveFeeder) {
+                actuator = ((PnpInventoryPassiveFeeder) feeder).getInventoryConsumption().getInventoryActuator();
+            }
+            if (actuator != null) { actuator.resetJobContext(); }
         }
         currentStep = new PreFlight();
         this.fireJobState(Configuration.get().getMachine().getSignalers(), AbstractJobProcessor.State.STOPPED);
@@ -305,13 +309,15 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
         private void checkInventoryFeeders() throws JobProcessorException {
             List<String> failures = new ArrayList<>();
             for (Feeder feeder : machine.getFeeders()) {
-                if (!(feeder instanceof PnpInventorySlotFeeder) || !feeder.isEnabled() || feeder.getPart() == null) {
+                if (!(feeder instanceof PnpInventorySlotFeeder || feeder instanceof PnpInventoryPassiveFeeder)
+                        || !feeder.isEnabled() || feeder.getPart() == null) {
                     continue;
                 }
                 boolean used = jobPlacements.stream().anyMatch(p -> p.getPartId().equals(feeder.getPart().getId()));
                 if (!used) { continue; }
                 try {
-                    ((PnpInventorySlotFeeder) feeder).preflight(job);
+                    if (feeder instanceof PnpInventorySlotFeeder) { ((PnpInventorySlotFeeder) feeder).preflight(job); }
+                    else { ((PnpInventoryPassiveFeeder) feeder).getInventoryConsumption().preflight(job); }
                 }
                 catch (Exception e) {
                     failures.add(feeder.getName() + ": " + e.getMessage());
@@ -1337,6 +1343,13 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
         
         @Override
         public Step stepImpl(PlannedPlacement plannedPlacement) throws JobProcessorException {
+            // Retry only saved accounting on resume, before allowing another physical pick or placement.
+            for (Feeder source : machine.getFeeders()) {
+                if (source instanceof PnpInventoryPassiveFeeder) {
+                    try { ((PnpInventoryPassiveFeeder) source).getInventoryConsumption().flush(); }
+                    catch (Exception e) { throw new JobProcessorException(source, e, true); }
+                }
+            }
             if (plannedPlacement == null) {
                 return new OptimizeNozzlesForAlign(plannedPlacements);
             }
@@ -1413,6 +1426,7 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
                     continue;
                 }
                 catch (JobProcessorException jpe) {
+                    if (jpe.isInterrupting()) { throw jpe; }
                     lastException = jpe;
                     continue;
                 }
@@ -1430,11 +1444,25 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
                     feederPickRetry(nozzle, feeder, jobPlacement, part);
                 }
                 catch (JobProcessorException jpe) {
+                    if (jpe.isInterrupting()) { throw jpe; }
+                    if (feeder instanceof PnpInventoryPassiveFeeder) {
+                        try {
+                            if (((PnpInventoryPassiveFeeder) feeder).getInventoryConsumption().pending()) {
+                                throw new JobProcessorException(feeder, jpe, true);
+                            }
+                        }
+                        catch (JobProcessorException e) { throw e; }
+                        catch (Exception e) { throw new JobProcessorException(feeder, e); }
+                    }
                     lastException = jpe;
                     discard(nozzle);
                     continue;
                 }
                 
+                if (feeder instanceof PnpInventoryPassiveFeeder) {
+                    try { ((PnpInventoryPassiveFeeder) feeder).getInventoryConsumption().flush(); }
+                    catch (Exception e) { throw new JobProcessorException(feeder, e, true); }
+                }
                 /**
                  * If we get here with no problems then we are done.
                  */
@@ -1469,6 +1497,9 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
                     }
                     Configuration.get().getScripting().on("Feeder.AfterFeed", globals);
                     return;
+                }
+                catch (ResolvedFeedException e) {
+                    throw new JobProcessorException(feeder, e, true);
                 }
                 catch (Feeder.FeederEmptyException e) {
                     // This exception gets handled in the outer retry loop
@@ -1511,8 +1542,15 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
                 try {
                     pick(nozzle, feeder, jobPlacement, part);
                     postPick(feeder, nozzle);
-                    checkPartOn(nozzle);
+                    checkPartOn(nozzle, feeder);
+                    if (feeder instanceof PnpInventoryPassiveFeeder) {
+                        ((PnpInventoryPassiveFeeder) feeder).getInventoryConsumption().picked();
+                    }
                     return;
+                }
+                catch (JobProcessorException e) {
+                    if (e.isInterrupting()) { throw e; }
+                    lastException = e;
                 }
                 catch (Exception e) {
                     lastException = e;
@@ -1531,6 +1569,10 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
                 Location pickLocation = feeder.getPickLocation();
                 nozzle.prepareForPickAndPlaceArticulation(pickLocation, placementLocation);
 
+                if (feeder instanceof PnpInventoryPassiveFeeder) {
+                    ((PnpInventoryPassiveFeeder) feeder).getInventoryConsumption().beforePick(job,
+                            jobPlacement.getBoardLocation().getUniqueId(), jobPlacement.getPlacement().getId());
+                }
                 // Move to pick location.
                 nozzle.moveToPickLocation(feeder);
 
@@ -1550,16 +1592,23 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
                 feeder.postPick(nozzle);
             }
             catch (Exception e) {
+                if (feeder instanceof PnpInventorySlotFeeder) {
+                    // The part has already been picked. Recover the feed before another pick.
+                    throw new JobProcessorException(feeder, e, true);
+                }
                 throw new JobProcessorException(feeder, nozzle, e);
             }
         }
         
-        private void checkPartOn(Nozzle nozzle) throws JobProcessorException {
+        private void checkPartOn(Nozzle nozzle, Feeder feeder) throws JobProcessorException {
             if (!nozzle.isPartOnEnabled(Nozzle.PartOnStep.AfterPick)) {
                 return;
             }
             try {
                 if(!nozzle.isPartOn()) {
+                    if (feeder instanceof PnpInventoryPassiveFeeder) {
+                        ((PnpInventoryPassiveFeeder) feeder).getInventoryConsumption().notPicked();
+                    }
                     throw new JobProcessorException(nozzle, "No part vacuum-detected after pick.");
                 }
             }
@@ -2595,6 +2644,7 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
                 return result;
             }
             catch (JobProcessorException e) {
+                if (e.isInterrupting() || plannedPlacement == null) { throw e; }
                 switch (plannedPlacement.jobPlacement.getPlacement().getEffectiveErrorHandling(job)) {
                     case Alert:
                         throw e;

@@ -21,7 +21,6 @@ import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 
 import org.openpnp.events.FeederSelectedEvent;
-import org.openpnp.gui.FeedersPanel;
 import org.openpnp.model.Configuration;
 import org.openpnp.spi.Feeder;
 import org.openpnp.util.UiUtils;
@@ -36,18 +35,24 @@ class PnpInventorySlotControls extends JPanel {
     private final JLabel job = PnpInventoryUi.status();
     private final JPanel recovery = new JPanel();
     private final JLabel recoveryStatus = PnpInventoryUi.status();
-    private final JButton resume;
-    private final JButton clear;
     private final java.beans.PropertyChangeListener operationListener = this::operationChanged;
 
     private void operationChanged(java.beans.PropertyChangeEvent event) {
         SwingUtilities.invokeLater(() -> {
             job.setText(feeder.jobStatus());
+            if ("inventoryFeedCleared".equals(event.getPropertyName())) {
+                recovery.setVisible(false);
+                status.setText("Saved request cleared. Use Feed after correcting the reported problem.");
+                revalidate();
+            }
+            if ("inventoryFeedCompleted".equals(event.getPropertyName())) {
+                recovery.setVisible(false);
+                status.setText("Feed completed.");
+                revalidate();
+            }
             if ("inventoryFailure".equals(event.getPropertyName())) {
                 recovery.setVisible(true);
-                recoveryStatus.setText("Feed stopped. Check status to see valid recovery actions.");
-                resume.setEnabled(false);
-                clear.setEnabled(false);
+                recoveryStatus.setText("See the feed error for the cause and next step.");
                 revalidate();
             }
         });
@@ -94,38 +99,13 @@ class PnpInventorySlotControls extends JPanel {
         add(PnpInventoryUi.buttons(status));
         recovery.setBorder(new TitledBorder("Recover saved feed"));
         recovery.add(PnpInventoryUi.buttons(recoveryStatus));
-        resume = button("Resume saved operation", () -> {
-            save.run();
-            UiUtils.submitUiMachineTask(() -> {
-                if (!connection().hasPendingFeed(feeder.getId())) {
-                    throw new IllegalStateException("No saved feed remains. Check status again.");
-                }
-                Configuration.get().getMachine().getDefaultHead().moveToSafeZ();
-                if (feeder.isFeedAfterPick()) { feeder.resumePendingFeed(); }
-                else { FeedersPanel.feedFeeder(feeder); }
-                SwingUtilities.invokeLater(this::refresh);
-            });
-        });
-        clear = button("Clear resolved operation", () -> {
-            save.run();
-            if (JOptionPane.showConfirmDialog(this,
-                    "Confirm the tape position has been checked and corrected before clearing the resolved operation.",
-                    "Recover feed", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) { return; }
-            UiUtils.submitUiMachineTask(() -> {
-                feeder.clearResolvedFeed();
-                SwingUtilities.invokeLater(this::refresh);
-            });
-        });
-        recovery.add(PnpInventoryUi.buttons(resume, clear));
-        resume.setEnabled(false);
-        clear.setEnabled(false);
         recovery.setVisible(false);
         add(recovery);
         // Only inspect the local journal on construction; never connect automatically.
         try {
             if (feeder.getInventoryActuator() != null && connection().hasPendingFeed(feeder.getId())) {
                 recovery.setVisible(true);
-                recoveryStatus.setText("Saved operation found. Check status to see valid recovery actions.");
+                recoveryStatus.setText("Saved feed found. Use Feed to continue it, or Check status to inspect it.");
             }
         }
         catch (Exception e) { status.setText(e.getMessage()); }
@@ -145,18 +125,13 @@ class PnpInventorySlotControls extends JPanel {
     }
 
     private void refresh() {
-        save.run();
-        resume.setEnabled(false);
-        clear.setEnabled(false);
         background(feeder::recoveryState, state -> {
             job.setText(feeder.jobStatus());
             boolean pending = !"none".equals(state);
             recovery.setVisible(pending);
-            status.setText(pending ? "A saved feed needs attention" : "No saved feed. Assignment and job are checked before feeding.");
+            status.setText(pending ? "A saved feed needs attention" : "No saved feed. Assignment and stock are checked before feeding.");
             recoveryStatus.setText("Operation: " + state + ("uncertain".equals(state) || "unknown".equals(state)
-                    ? ". Resolve in PnPInventory, then check status again." : ""));
-            resume.setEnabled(java.util.Arrays.asList("queued", "dispatched", "running", "succeeded").contains(state));
-            clear.setEnabled(java.util.Arrays.asList("failed", "cancelled", "reconciled").contains(state));
+                    ? ". Verify the outcome in PnPInventory before using Feed." : ". Use Feed to continue."));
             revalidate();
         });
     }
@@ -199,8 +174,6 @@ class PnpInventorySlotControls extends JPanel {
             @Override protected T doInBackground() throws Exception { return action.call(); }
             @Override protected void done() {
                 for (JButton button : buttons) { button.setEnabled(true); }
-                resume.setEnabled(false);
-                clear.setEnabled(false);
                 UiUtils.messageBoxOnException(() -> {
                     try { success.accept(get()); }
                     catch (java.util.concurrent.ExecutionException e) {

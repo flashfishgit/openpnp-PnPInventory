@@ -1,227 +1,285 @@
 package org.openpnp.machine.pnpinventory;
 
 import static org.junit.jupiter.api.Assertions.*;
-
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.concurrent.atomic.AtomicBoolean;
-
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
+import java.util.*;
+import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.openpnp.machine.reference.ReferenceMachine;
-import org.openpnp.machine.reference.ReferenceNozzleTip;
 import org.openpnp.model.Configuration;
-import org.openpnp.model.Footprint;
-import org.openpnp.model.Length;
-import org.openpnp.model.LengthUnit;
 import org.openpnp.model.Part;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
+import com.google.gson.*;
+import com.sun.net.httpserver.*;
 
 class PnpInventoryCatalogSyncTest {
     @TempDir Path directory;
-    private HttpServer server;
-    private PnpInventoryActuator actuator;
-    private Part part;
-    private org.openpnp.model.Package pkg;
-    private final Map<String, JsonObject> imports = new HashMap<>();
-    private final Map<String, JsonObject> operations = new HashMap<>();
-    private final Map<String, JsonObject> catalog = new HashMap<>();
-    private final AtomicBoolean loseStage = new AtomicBoolean();
-    private final AtomicBoolean loseApply = new AtomicBoolean();
-    private boolean invalid;
-    private boolean conflict;
-    private int applied;
-    private int requests;
+    HttpServer server;
+    PnpInventoryActuator actuator;
+    Part part;
+    Map<String, JsonObject> records = new HashMap<>();
+    Map<String, Integer> revisions = new HashMap<>();
+    List<String> writes = new ArrayList<>();
+    List<String> tags = new ArrayList<>();
+    boolean loseCreate;
+    boolean loseUpdate;
+    boolean rejectPart;
+    boolean conflict;
+    boolean roundDimensions;
+    double dimensionError;
 
     @BeforeEach void setup() throws Exception {
         Configuration.initialize(directory.toFile());
         ReferenceMachine machine = new ReferenceMachine();
         Configuration.get().setMachine(machine);
-        pkg = new org.openpnp.model.Package("0603");
-        pkg.setDescription("Chip resistor");
+        org.openpnp.model.Package pkg = new org.openpnp.model.Package("0603");
         Configuration.get().addPackage(pkg);
         part = new Part("R10K");
-        part.setName("10 kOhm");
+        part.setName("10k resistor");
         part.setPackage(pkg);
-        part.setHeight(new Length(0.5, LengthUnit.Millimeters));
         Configuration.get().addPart(part);
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/api/v1/", this::respond);
         server.start();
         actuator = new PnpInventoryActuator();
         actuator.setPort(server.getAddress().getPort());
-        actuator.setMachineId("machine");
-        actuator.setPollIntervalMilliseconds(1);
         machine.addActuator(actuator);
     }
 
     @AfterEach void stop() { server.stop(0); }
 
-    private void respond(HttpExchange exchange) throws IOException {
-        requests++;
-        String path = exchange.getRequestURI().getPath().substring("/api/v1/".length());
-        JsonObject result = new JsonObject();
+    void respond(HttpExchange exchange) throws IOException {
+        String path = exchange.getRequestURI().getPath().substring(8);
+        String method = exchange.getRequestMethod();
         int status = 200;
-        if ("POST".equals(exchange.getRequestMethod()) && path.equals("imports")) {
-            JsonObject body = read(exchange);
-            String id = body.get("id").getAsString();
-            JsonObject previous = imports.putIfAbsent(id, body);
-            if (previous != null && !previous.equals(body)) { status = 409; }
-            else if (loseStage.getAndSet(false)) { status = 503; }
-            else {
-                result.addProperty("id", id);
-                result.addProperty("machineId", "machine");
-                result.addProperty("state", invalid ? "invalid" : "ready");
-                result.addProperty("proposalRevision", 7);
-                result.add("issues", new JsonParser().parse(invalid
-                        ? "[{\"path\":\"parts[0]\",\"code\":\"mapping-conflict\",\"message\":\"Resolve the mapping\"}]" : "[]"));
-            }
+        JsonObject result = new JsonObject();
+        if (!(path.startsWith("packages") || path.startsWith("parts") || path.startsWith("feeders"))) { status = 404; }
+        else if (method.equals("GET")) {
+            if (!records.containsKey(path)) { status = 404; }
+            else { result = records.get(path); }
         }
-        else if (path.equals("operations") && "POST".equals(exchange.getRequestMethod())) {
-            JsonObject body = read(exchange);
-            String id = body.get("id").getAsString();
-            if (!"import.apply".equals(body.get("type").getAsString())) { status = 422; }
-            else if (conflict) { status = 409; }
+        else {
+            JsonObject body = new JsonParser().parse(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
+            writes.add(method + " " + path);
+            String tag = exchange.getRequestHeaders().getFirst("If-Match");
+            tags.add(tag == null ? "" : tag);
+            String key = method.equals("POST") ? path + "/" + body.get("id").getAsString() : path;
+            if (path.equals("parts")
+                    && (rejectPart || !records.containsKey("packages/" + body.get("packageId").getAsString()))) {
+                status = 422;
+            }
+            else if (method.equals("POST") && records.containsKey(key)) { status = 409; }
+            else if (method.equals("PUT") && !records.containsKey(key)) { status = 404; }
+            else if (method.equals("PUT") && (conflict || !Objects.equals(tag, "\"rev:" + revisions.get(key) + "\""))) { status = 412; }
             else {
-                JsonObject previous = operations.putIfAbsent(id, body);
-                if (previous != null && !previous.equals(body)) { status = 409; }
-                else {
-                    if (previous == null) {
-                        JsonObject snapshot = imports.get(body.get("importId").getAsString());
-                        for (String kind : new String[] {"parts", "packages", "nozzleTips"}) {
-                            for (com.google.gson.JsonElement value : snapshot.getAsJsonArray(kind)) {
-                                JsonObject item = value.getAsJsonObject();
-                                catalog.put(kind + ":" + item.get("sourceId").getAsString(), item);
-                            }
+                if (method.equals("POST")) { UUID.fromString(body.get("id").getAsString()); }
+                result = new JsonParser().parse(body.toString()).getAsJsonObject();
+                if (method.equals("PUT")) { result.addProperty(path.endsWith("/metadata") ? "feederId" : "id", path.split("/")[1]); }
+                if (roundDimensions) {
+                    for (String field : new String[] {"bodyWidthMm", "bodyHeightMm", "heightMm", "defaultFeedPitchMm"}) {
+                        if (result.has(field) && !result.get(field).isJsonNull()) {
+                            result.addProperty(field, Math.nextUp(result.get(field).getAsDouble()) + dimensionError);
                         }
-                        applied++;
-                    }
-                    if (loseApply.getAndSet(false)) { status = 503; }
-                    else {
-                        result.addProperty("id", id);
-                        result.addProperty("state", "queued");
                     }
                 }
+                revisions.put(key, revisions.getOrDefault(key, 0) + 1);
+                result.addProperty("revision", revisions.get(key));
+                records.put(key, result);
+                if (path.equals("feeders")) {
+                    JsonObject metadata = new JsonObject();
+                    metadata.addProperty("feederId", body.get("id").getAsString());
+                    metadata.add("name", body.get("name"));
+                    metadata.add("description", body.get("description"));
+                    metadata.add("ownerUserId", JsonNull.INSTANCE);
+                    metadata.addProperty("enabled", true);
+                    records.put(key + "/metadata", metadata);
+                    revisions.put(key + "/metadata", 1);
+                }
+                if (method.equals("POST") && loseCreate) { loseCreate = false;
+                status = 504; }
+                else if (method.equals("PUT") && loseUpdate) { loseUpdate = false;
+                status = 504; }
             }
         }
-        else if (path.startsWith("operations/") && "GET".equals(exchange.getRequestMethod())) {
-            String id = path.substring("operations/".length());
-            result.addProperty("id", id);
-            result.addProperty("state", "succeeded");
-            JsonObject appliedResult = new JsonObject();
-            appliedResult.addProperty("importId", operations.get(id).get("importId").getAsString());
-            appliedResult.addProperty("applied", true);
-            result.add("result", appliedResult);
-        }
-        else { status = 404; }
+        if (revisions.containsKey(path)) { exchange.getResponseHeaders().set("ETag", "\"rev:" + revisions.get(path) + "\""); }
         byte[] bytes = result.toString().getBytes(StandardCharsets.UTF_8);
         exchange.sendResponseHeaders(status, bytes.length);
         exchange.getResponseBody().write(bytes);
         exchange.close();
     }
 
-    private JsonObject read(HttpExchange exchange) throws IOException {
-        return new JsonParser().parse(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
-    }
+    String partPath() throws Exception { return "parts/" + new PnpInventoryMappings(actuator).backendId("part", part.getId(), false); }
 
-    @Test void createsThenUpdatesUsingStableSourceIdsWithoutStockOrAssignments() throws Exception {
-        assertTrue(actuator.syncCatalog().contains("1 packages, 1 parts"));
-        assertEquals(2, catalog.size());
-        part.setName("Updated resistor");
-        pkg.setDescription("Updated footprint description");
+    @Test void createsThenReplacesThroughBackendUsingExactEtagAndPreservingBackendFields() throws Exception {
         actuator.syncCatalog();
-        assertEquals(2, catalog.size());
-        assertEquals("Updated resistor", catalog.get("parts:R10K").get("name").getAsString());
-        assertEquals("Updated footprint description", catalog.get("packages:0603").get("description").getAsString());
-        for (JsonObject snapshot : imports.values()) {
-            assertEquals(0, snapshot.getAsJsonArray("feeders").size());
-            assertFalse(snapshot.has("containers"));
-            assertFalse(snapshot.getAsJsonArray("parts").get(0).getAsJsonObject().has("quantity"));
-        }
-        assertFalse(java.nio.file.Files.exists(actuator.journal("catalog-sync")));
+        assertEquals(2, writes.size());
+        String key = partPath();
+        records.get(key).addProperty("notes", "Keep inventory notes");
+        records.get(key).addProperty("lowStockThreshold", 25);
+        part.setName("updated resistor");
+        actuator.syncCatalog();
+        assertEquals("updated resistor", records.get(key).get("name").getAsString());
+        assertEquals("Keep inventory notes", records.get(key).get("notes").getAsString());
+        assertEquals(25, records.get(key).get("lowStockThreshold").getAsInt());
+        assertEquals("\"rev:1\"", tags.get(2));
+        assertEquals("PUT " + key, writes.get(2));
+        assertFalse(records.get(key).has("profileSettings"));
+        assertFalse(records.get(key).has("sourceId"));
     }
 
-    @Test void lostImportResponseReplaysOriginalSnapshotEvenAfterLocalEdit() throws Exception {
-        loseStage.set(true);
+    @Test void lostCreateResponseRecoversByGetAndSyncsCurrentConfiguration() throws Exception {
+        loseCreate = true;
         assertThrows(IOException.class, actuator::syncCatalog);
-        part.setName("New local name");
-        assertTrue(actuator.syncCatalog().contains("Saved snapshot resumed"));
-        assertEquals(1, imports.size());
-        assertEquals("10 kOhm", catalog.get("parts:R10K").get("name").getAsString());
+        part.setName("later edit");
         actuator.syncCatalog();
-        assertEquals("New local name", catalog.get("parts:R10K").get("name").getAsString());
+        assertEquals(2, writes.size());
+        assertEquals("later edit", records.get(partPath()).get("name").getAsString());
     }
 
-    @Test void lostApplyResponseDoesNotApplyTwice() throws Exception {
-        loseApply.set(true);
+    @Test void restoresPackageSkippedByLegacyJournalBeforeRetryingPart() throws Exception {
+        rejectPart = true;
+        assertThrows(IOException.class, actuator::syncCatalog);
+        String packageId = new PnpInventoryMappings(actuator).backendId("package", "0603", false);
+        String packagePath = "packages/" + packageId;
+        JsonObject packageRecord = records.remove(packagePath);
+        Path journal = actuator.journal("catalog-crud");
+        JsonObject saved = actuator.readIntent(journal);
+        JsonObject completed = saved.getAsJsonArray("items").get(0).getAsJsonObject();
+        JsonObject request = new JsonParser().parse(packageRecord.toString()).getAsJsonObject();
+        request.remove("revision");
+        completed.add("request", request);
+        completed.addProperty("method", "POST");
+        completed.addProperty("path", "packages");
+        saved.addProperty("index", 1);
+        actuator.persistIntent(journal, saved);
+
+        rejectPart = false;
+        actuator.syncCatalog();
+
+        assertEquals(Arrays.asList("POST packages", "POST parts", "POST packages", "POST parts"), writes);
+        assertEquals(packageId, records.get(partPath()).get("packageId").getAsString());
+        assertFalse(java.nio.file.Files.exists(journal));
+    }
+
+    @Test void removingLocalItemsLeavesInventoryRecordsInPlace() throws Exception {
+        actuator.syncCatalog();
+        String key = partPath();
+        Configuration.get().removePart(part);
+        Configuration.get().removePackage(part.getPackage());
+
+        actuator.syncCatalog();
+
+        assertEquals(2, writes.size());
+        assertTrue(records.containsKey(key));
+        assertEquals(2, records.size());
+    }
+
+    @Test void lostPutResponseIsVerifiedWithoutAnotherWrite() throws Exception {
+        actuator.syncCatalog();
+        part.setName("updated");
+        loseUpdate = true;
         assertThrows(IOException.class, actuator::syncCatalog);
         actuator.syncCatalog();
-        assertEquals(1, imports.size());
-        assertEquals(1, operations.size());
-        assertEquals(1, applied);
+        assertEquals(3, writes.size());
     }
 
-    @Test void validationFailureAndDefinitiveConflictAllowFreshCorrectedProposal() throws Exception {
-        invalid = true;
-        IOException failure = assertThrows(IOException.class, actuator::syncCatalog);
-        assertTrue(failure.getMessage().contains("parts[0]"));
-        assertTrue(operations.isEmpty());
-        invalid = false;
+    @Test void concurrencyConflictRetainsExactEtagAndNeverForceOverwrites() throws Exception {
+        actuator.syncCatalog();
+        part.setName("updated");
         conflict = true;
         assertThrows(IOException.class, actuator::syncCatalog);
-        assertFalse(java.nio.file.Files.exists(actuator.journal("catalog-sync")));
-        conflict = false;
-        actuator.syncCatalog();
-        assertEquals(3, imports.size());
-        assertEquals(1, applied);
+        assertThrows(IOException.class, actuator::syncCatalog);
+        assertEquals(tags.get(2), tags.get(3));
+        assertEquals("10k resistor", records.get(partPath()).get("name").getAsString());
     }
 
-    @Test void wrongMachineCannotReplayAndOrphanPartFailsBeforeNetwork() throws Exception {
-        part.setPackage(null);
-        assertThrows(IOException.class, actuator::syncCatalog);
-        assertEquals(0, requests);
-        part.setPackage(pkg);
-        loseStage.set(true);
-        assertThrows(IOException.class, actuator::syncCatalog);
-        int before = requests;
-        actuator.setMachineId("other-machine");
-        assertThrows(IOException.class, actuator::syncCatalog);
-        assertEquals(before, requests);
+    @Test void localMappingsSurviveRestartAndAreScopedToBackend() throws Exception {
+        actuator.syncCatalog();
+        PnpInventoryMappings mappings = new PnpInventoryMappings(actuator);
+        String id = mappings.backendId("part", "R10K", false);
+        assertEquals("R10K", mappings.localId("part", id));
+        assertEquals(id, new PnpInventoryMappings(actuator).backendId("part", "R10K", false));
+        actuator.setPort(actuator.getPort() + 1);
+        assertNull(new PnpInventoryMappings(actuator).backendId("part", "R10K", false));
     }
 
-    @Test void convertsGeometryAndIncludesNozzleCompatibilityAndProfiles() throws Exception {
-        ReferenceNozzleTip tip = new ReferenceNozzleTip();
-        tip.setName("Small tip");
-        Configuration.get().getMachine().addNozzleTip(tip);
-        pkg.addCompatibleNozzleTip(tip);
-        Footprint footprint = pkg.getFootprint();
-        footprint.setUnits(LengthUnit.Inches);
-        footprint.setBodyWidth(0.1);
-        footprint.setBodyHeight(0.05);
-        Footprint.Pad pad = new Footprint.Pad();
-        pad.setName("1");
-        pad.setWidth(0.01);
-        pad.setHeight(0.02);
-        pad.setX(-0.03);
-        footprint.addPad(pad);
+    @Test void externalFeederUsesPublicCreationWithNoHardwareAddress() throws Exception {
+        PnpInventoryStripFeeder feeder = new PnpInventoryStripFeeder();
+        feeder.getInventoryConsumption().setInventoryActuator(actuator);
+        Configuration.get().getMachine().addFeeder(feeder);
         actuator.syncCatalog();
-        JsonObject exported = catalog.get("packages:0603");
-        assertEquals(2.54, exported.get("bodyWidthMm").getAsDouble(), 1e-8);
-        JsonObject exportedPad = exported.getAsJsonObject("footprint").getAsJsonArray("pads").get(0).getAsJsonObject();
-        assertEquals(0.254, exportedPad.get("widthMm").getAsDouble(), 1e-8);
-        assertEquals(-0.762, exportedPad.get("xMm").getAsDouble(), 1e-8);
-        assertEquals(tip.getId(), exported.getAsJsonArray("compatibleNozzleTipSourceIds").get(0).getAsString());
-        assertTrue(exported.has("profileSettings"));
-        assertTrue(catalog.get("parts:R10K").has("profileSettings"));
-        assertTrue(catalog.containsKey("nozzleTips:" + tip.getId()));
+        String id = new PnpInventoryMappings(actuator).backendId("feeder", feeder.getId(), false);
+        JsonObject data = records.get("feeders/" + id);
+        assertEquals("external", data.get("kind").getAsString());
+        assertTrue(data.get("busId").isJsonNull());
+        assertFalse(data.has("partSourceId"));
+        assertFalse(data.has("containerId"));
+        actuator.syncCatalog();
+        assertEquals(1, writes.stream().filter(s -> s.equals("POST feeders")).count());
+    }
+
+    private void configureDimensions() {
+        part.getPackage().getFootprint().setUnits(org.openpnp.model.LengthUnit.Millimeters);
+        part.getPackage().getFootprint().setBodyWidth(2.5);
+        part.getPackage().getFootprint().setBodyHeight(3.0000002000000006);
+        part.setHeight(new org.openpnp.model.Length(0.5, org.openpnp.model.LengthUnit.Millimeters));
+        roundDimensions = true;
+    }
+
+    @Test void dimensionRoundOffPassesReadbackAndAvoidsUnnecessaryUpdates() throws Exception {
+        configureDimensions();
+        actuator.syncCatalog();
+        actuator.syncCatalog();
+        assertEquals(2, writes.size());
+        String id = new PnpInventoryMappings(actuator).backendId("package", "0603", false);
+        assertEquals(3.000000200000001, records.get("packages/" + id).get("bodyHeightMm").getAsDouble());
+        assertTrue(records.get("packages/" + id).get("defaultFeedPitchMm").isJsonNull());
+    }
+
+    @Test void roundedSavedCreateResumesWithoutDuplicatePost() throws Exception {
+        configureDimensions();
+        loseCreate = true;
+        assertThrows(IOException.class, actuator::syncCatalog);
+        actuator.syncCatalog();
+        assertEquals(2, writes.size());
+    }
+
+    @Test void roundedSavedReplacementResumesWithoutRepeatingPut() throws Exception {
+        configureDimensions();
+        actuator.syncCatalog();
+        part.setHeight(new org.openpnp.model.Length(0.6, org.openpnp.model.LengthUnit.Millimeters));
+        loseUpdate = true;
+        assertThrows(IOException.class, actuator::syncCatalog);
+        actuator.syncCatalog();
+        assertEquals(3, writes.size());
+    }
+
+    @Test void meaningfulDimensionDifferenceStillBlocksReadbackAndRetry() throws Exception {
+        configureDimensions();
+        dimensionError = 0.001;
+        assertThrows(IOException.class, actuator::syncCatalog);
+        assertThrows(IOException.class, actuator::syncCatalog);
+        assertEquals(1, writes.size());
+    }
+
+    @Test void roundedDimensionDoesNotHideChangedTextOrAcceptNumericStrings() throws Exception {
+        configureDimensions();
+        loseCreate = true;
+        assertThrows(IOException.class, actuator::syncCatalog);
+        JsonObject saved = records.values().iterator().next();
+        saved.addProperty("description", "Changed by another operator");
+        assertThrows(IOException.class, actuator::syncCatalog);
+        saved.addProperty("description", "");
+        saved.addProperty("bodyHeightMm", "3.000000200000001");
+        assertThrows(IOException.class, actuator::syncCatalog);
+        assertEquals(1, writes.size());
+    }
+
+    @Test void legacyImportCannotBeReplayedOnReducedBackend() throws Exception {
+        actuator.persistIntent(actuator.journal("catalog-sync"), new JsonObject());
+        assertThrows(IOException.class, actuator::syncCatalog);
+        assertTrue(writes.isEmpty());
     }
 }

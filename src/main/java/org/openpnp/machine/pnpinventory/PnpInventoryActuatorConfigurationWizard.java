@@ -26,20 +26,14 @@ public class PnpInventoryActuatorConfigurationWizard extends AbstractConfigurati
     private final JTextField username = new JTextField(24);
     private final JPasswordField password = new JPasswordField(24);
     private final JTextField bus = new JTextField(36);
-    private final JTextField machine = new JTextField(36);
-    private final JTextField machineName = new JTextField(24);
     private final JTextField requestTimeout = new JTextField(8);
     private final JTextField pollInterval = new JTextField(8);
     private final JLabel status = PnpInventoryUi.status();
     private final JLabel connectionStatus = PnpInventoryUi.status();
-    private final JLabel configuredMachine = PnpInventoryUi.status();
     private final JLabel authentication = PnpInventoryUi.status();
-    private final JComboBox<PnpInventoryActuator.MachineChoice> machines = new JComboBox<>();
     private final JButton syncCatalog = new JButton("Sync catalog");
     private final JButton syncAll = new JButton("Sync all slots");
     private final JButton test = new JButton("Test connection");
-    private final JButton discover = new JButton("Load machines");
-    private boolean loadingMachines;
     private final JButton login = new JButton("Log in");
     private final JButton logout = new JButton("Log out");
 
@@ -48,20 +42,16 @@ public class PnpInventoryActuatorConfigurationWizard extends AbstractConfigurati
         JPanel panel = PnpInventoryUi.form();
         panel.setBorder(new TitledBorder("PnPInventory API"));
         add(panel, "Name", name);
-        add(panel, "Address (host or https://host)", address);
+        add(panel, "Backend address (host or https://host)", address);
+        address.setToolTipText("Public backend only (normally port 8080). Never configure the private database service.");
         add(panel, "Port", port);
         add(panel, "Username", username);
         add(panel, "Password (not saved)", password);
         PnpInventoryUi.row(panel, "", PnpInventoryUi.buttons(login, logout, test));
-        machines.setPrototypeDisplayValue(null);
-        machines.setPreferredSize(new java.awt.Dimension(220, machines.getPreferredSize().height));
-        PnpInventoryUi.row(panel, "Machine", PnpInventoryUi.buttons(machines, discover));
-        configuredMachine.setText(actuator.getMachineName().isEmpty() ? actuator.getMachineId() : actuator.getMachineName());
-        PnpInventoryUi.row(panel, "Configured machine", configuredMachine);
         PnpInventoryUi.row(panel, "Connection", connectionStatus);
         PnpInventoryUi.row(panel, "Authentication", authentication);
         PnpInventoryUi.row(panel, "OpenPnP definitions", PnpInventoryUi.buttons(syncCatalog));
-        syncCatalog.setToolTipText("Upload packages, parts, nozzle tips and supported settings. Creates missing definitions and updates mapped records; does not change stock or containers.");
+        syncCatalog.setToolTipText("Sync supported package/part fields and external feeders through the backend. Writes are individual; geometry and nozzle tips stay local.");
         syncCatalog.addActionListener(e -> UiUtils.messageBoxOnException(() -> {
             applyAction.actionPerformed(e);
             busy(true);
@@ -105,8 +95,6 @@ public class PnpInventoryActuatorConfigurationWizard extends AbstractConfigurati
         advanced.setBorder(new TitledBorder("Advanced connection settings"));
         add(advanced, "Bearer token (filled by login)", token);
         add(advanced, "Bus UUID (optional for a single bus)", bus);
-        add(advanced, "Machine name (alternative to UUID)", machineName);
-        add(advanced, "Machine UUID", machine);
         add(advanced, "HTTP request timeout (ms)", requestTimeout);
         add(advanced, "Status polling interval (ms)", pollInterval);
         requestTimeout.setToolTipText("Limits one HTTP request. Maximum feed completion wait is configured in each feeder.");
@@ -132,18 +120,6 @@ public class PnpInventoryActuatorConfigurationWizard extends AbstractConfigurati
                 }
             });
         }));
-        discover.addActionListener(e -> UiUtils.messageBoxOnException(() -> {
-            applyAction.actionPerformed(e);
-            loadMachines();
-        }));
-        machines.addActionListener(e -> {
-            if (!loadingMachines && machines.getSelectedItem() instanceof PnpInventoryActuator.MachineChoice) {
-                PnpInventoryActuator.MachineChoice choice = (PnpInventoryActuator.MachineChoice) machines.getSelectedItem();
-                machine.setText(choice.id);
-                configuredMachine.setText(choice.toString());
-                machineName.setText(""); // Stable UUID survives a backend display-name change.
-            }
-        });
         token.setToolTipText("The session token is saved in the OpenPnP configuration and reused until expiry. Passwords are not saved.");
         login.addActionListener(e -> UiUtils.messageBoxOnException(() -> {
             applyAction.actionPerformed(e);
@@ -206,46 +182,12 @@ public class PnpInventoryActuatorConfigurationWizard extends AbstractConfigurati
         login.setEnabled(!value);
         logout.setEnabled(!value);
         test.setEnabled(!value);
-        discover.setEnabled(!value);
         syncAll.setEnabled(!value);
         syncCatalog.setEnabled(!value);
-        machines.setEnabled(!value);
-        for (JTextField field : new JTextField[] {address, port, username, password, token, bus, machine,
-                machineName, requestTimeout, pollInterval}) {
+        for (JTextField field : new JTextField[] {address, port, username, password, token, bus, requestTimeout, pollInterval}) {
             field.setEnabled(!value);
         }
         applyAction.setEnabled(!value);
-    }
-
-    private void loadMachines() {
-        busy(true);
-        status.setText("Loading authorized machines...");
-        new SwingWorker<java.util.List<PnpInventoryActuator.MachineChoice>, Void>() {
-            @Override protected java.util.List<PnpInventoryActuator.MachineChoice> doInBackground() throws Exception {
-                return actuator.discoverMachines();
-            }
-            @Override protected void done() {
-                busy(false);
-                UiUtils.messageBoxOnException(() -> {
-                    try {
-                        java.util.List<PnpInventoryActuator.MachineChoice> choices = get();
-                        loadingMachines = true;
-                        machines.removeAllItems();
-                        for (PnpInventoryActuator.MachineChoice choice : choices) { machines.addItem(choice); }
-                        machines.setSelectedItem(null);
-                        for (PnpInventoryActuator.MachineChoice choice : choices) {
-                            if (choice.id.equals(actuator.getMachineId())) { machines.setSelectedItem(choice); }
-                        }
-                        status.setText(choices.isEmpty() ? "No authorized machines found" : "Select your machine, then Apply");
-                    }
-                    catch (java.util.concurrent.ExecutionException e) {
-                        status.setText("Machine discovery failed");
-                        throw new Exception(e.getCause().getMessage(), e.getCause());
-                    }
-                    finally { loadingMachines = false; }
-                });
-            }
-        }.execute();
     }
 
     private void add(JPanel panel, String label, JTextField field) {
@@ -261,8 +203,6 @@ public class PnpInventoryActuatorConfigurationWizard extends AbstractConfigurati
         addWrappedBinding(actuator, "username", username, "text");
         addWrappedBinding(actuator, "accessToken", token, "text");
         addWrappedBinding(actuator, "busId", bus, "text");
-        addWrappedBinding(actuator, "machineId", machine, "text");
-        addWrappedBinding(actuator, "machineName", machineName, "text");
         addWrappedBinding(actuator, "requestTimeoutMilliseconds", requestTimeout, "text", integer);
         addWrappedBinding(actuator, "pollIntervalMilliseconds", pollInterval, "text", integer);
     }

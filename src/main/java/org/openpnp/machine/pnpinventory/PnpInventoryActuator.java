@@ -26,7 +26,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 
-/** Shared REST connection, assignment lookup and durable, idempotent feed operations. */
+/** Public backend connection with locally journaled hardware and separate stock accounting. */
 public class PnpInventoryActuator extends ReferenceActuator {
     @Attribute(required = false)
     private String address = "127.0.0.1";
@@ -55,7 +55,7 @@ public class PnpInventoryActuator extends ReferenceActuator {
     private String sessionExpiresAt = "";
     @Attribute(required = false)
     private String jobName = "";
-    // Persist identity, but revalidate state and fetch the allocation for every new job feed.
+    // Compatibility fields from older XML; v0.15 never sends these to the backend.
     @Attribute(required = false)
     private String jobId = "";
     private transient long allocationRevision = 1;
@@ -120,32 +120,20 @@ public class PnpInventoryActuator extends ReferenceActuator {
 
     /** Read-only discovery, also available with the machine disabled. */
     private java.util.List<JsonObject> collection(String path) throws Exception {
-        PnpInventoryApi connection = api();
-        String first = path;
-        java.util.List<JsonObject> result = new java.util.ArrayList<>();
-        Set<String> cursors = new HashSet<>();
-        while (true) {
-            JsonObject page = connection.request("GET", path, null);
-            for (JsonElement value : PnpInventoryApi.items(page)) {
-                result.add(PnpInventoryApi.object(value, "items entry"));
-            }
-            if (!page.has("nextCursor") || page.get("nextCursor").isJsonNull()) {
-                return result;
-            }
-            String cursor = PnpInventoryApi.required(page, "nextCursor");
-            if (!cursors.add(cursor)) {
-                throw new IOException("Repeated discovery cursor.");
-            }
-            path = first + "&cursor=" + PnpInventoryApi.segment(cursor);
+        JsonObject page = api().request("GET", path, null);
+        if (page.has("nextCursor") && !page.get("nextCursor").isJsonNull()) {
+            throw new IOException("Unexpected pagination in backend v0.15 response.");
         }
-    }
-
-    public java.util.List<MachineChoice> discoverMachines() throws Exception {
-        java.util.List<MachineChoice> result = new java.util.ArrayList<>();
-        for (JsonObject value : collection("machines?limit=200")) {
-            result.add(new MachineChoice(value));
+        java.util.List<JsonObject> result = new java.util.ArrayList<>();
+        for (JsonElement value : PnpInventoryApi.items(page)) {
+            result.add(PnpInventoryApi.object(value, "items entry"));
         }
         return result;
+    }
+
+    /** Compatibility for older scripts; no machine registry exists in backend v0.15. */
+    public java.util.List<MachineChoice> discoverMachines() throws Exception {
+        throw new IOException("Backend v0.15 has no machine registry; jobs remain local to OpenPnP.");
     }
 
     public String testConnection() throws Exception {
@@ -177,7 +165,7 @@ public class PnpInventoryActuator extends ReferenceActuator {
         catch (IOException e) { return "Invalid session expiry; log in again"; }
     }
 
-    /** Publish OpenPnP-owned definitions; the backend atomically creates or updates mapped records. */
+    /** Reconcile OpenPnP-owned definitions with the mapped backend records. */
     public synchronized String syncCatalog() throws Exception {
         try {
             return new PnpInventoryCatalogSync(this).sync();
@@ -203,7 +191,7 @@ public class PnpInventoryActuator extends ReferenceActuator {
         String scanBus = busId;
         if (scanBus.isEmpty()) {
             Set<String> buses = new HashSet<>();
-            for (JsonObject value : collection("feeders?limit=200")) {
+            for (JsonObject value : collection("feeders")) {
                 if ("fbus".equals(PnpInventoryApi.required(value, "kind"))
                         && value.has("busId") && !value.get("busId").isJsonNull()) {
                     buses.add(PnpInventoryApi.required(value, "busId"));
@@ -229,8 +217,7 @@ public class PnpInventoryActuator extends ReferenceActuator {
             JsonObject device = connection.request("GET", "feeders/" + PnpInventoryApi.segment(value.getAsString()), null);
             if (!value.getAsString().equals(PnpInventoryApi.required(device, "id"))
                     || !scanBus.equals(PnpInventoryApi.required(device, "busId"))
-                    || !"fbus".equals(PnpInventoryApi.required(device, "kind"))
-                    || !PnpInventoryApi.bool(device, "online")) {
+                    || !"fbus".equals(PnpInventoryApi.required(device, "kind"))) {
                 throw new IOException("Scan observations changed or are inconsistent. Retry Sync all.");
             }
             int slot = Math.toIntExact(PnpInventoryApi.integer(device, "fbusAddress"));
@@ -280,6 +267,7 @@ public class PnpInventoryActuator extends ReferenceActuator {
 
     private JsonObject scanBus(PnpInventoryApi connection, String scanBus) throws Exception {
         Path file = journal("bus-scan");
+        boolean resumed = Files.exists(file);
         JsonObject entry;
         if (Files.exists(file)) {
             entry = readIntent(file);
@@ -301,10 +289,13 @@ public class PnpInventoryActuator extends ReferenceActuator {
         request.addProperty("type", "bus.scan");
         request.addProperty("busId", scanBus);
         request.add("parameters", new JsonObject());
-        JsonObject operation = connection.request("POST", "operations", request);
+        JsonObject operation = resumed ? connection.request("GET", "operations/" + PnpInventoryApi.segment(id), null)
+                : postOperation(connection, file, entry, request);
+        id = PnpInventoryApi.required(entry, "id");
         long deadline = System.nanoTime() + 60_000_000_000L;
         while (true) {
-            if (!id.equals(PnpInventoryApi.required(operation, "id"))) { throw new IOException("Scan operation ID mismatch."); }
+            if (!id.equals(PnpInventoryApi.required(operation, "id"))
+                    || !"bus.scan".equals(PnpInventoryApi.required(operation, "type"))) { throw new IOException("Scan operation identity mismatch."); }
             String state = PnpInventoryApi.required(operation, "state");
             if ("succeeded".equals(state)) {
                 JsonObject result = PnpInventoryApi.object(operation.get("result"), "scan result");
@@ -313,7 +304,8 @@ public class PnpInventoryActuator extends ReferenceActuator {
             }
             if (java.util.Arrays.asList("failed", "cancelled", "reconciled").contains(state)) {
                 Files.delete(file);
-                throw new IOException("Bus scan did not complete. Slot components were not changed. Retry Sync all.");
+                throw new IOException("Bus scan " + state + " (operation " + id
+                        + "). Saved request cleared. Check PnPInventory, then use Sync all to start a new scan.");
             }
             if (!java.util.Arrays.asList("queued", "dispatched", "running").contains(state)) {
                 throw new IOException("Bus scan outcome is uncertain. Resolve it in the backend and retry Sync all.");
@@ -340,7 +332,7 @@ public class PnpInventoryActuator extends ReferenceActuator {
 
     public java.util.List<SlotChoice> discoverSlots() throws Exception {
         java.util.List<SlotChoice> result = new java.util.ArrayList<>();
-        for (JsonObject value : collection("feeders?limit=200" + (busId.isEmpty() ? "" : "&busId=" + PnpInventoryApi.segment(busId)))) {
+        for (JsonObject value : collection("feeders" + (busId.isEmpty() ? "" : "?busId=" + PnpInventoryApi.segment(busId)))) {
             if (!"fbus".equals(PnpInventoryApi.required(value, "kind"))) { continue; }
             int slot = Math.toIntExact(PnpInventoryApi.integer(value, "fbusAddress"));
             validateSlot(slot);
@@ -371,6 +363,8 @@ public class PnpInventoryActuator extends ReferenceActuator {
                 || slot != PnpInventoryApi.integer(entry, "slot")) {
             throw new IOException("Restore the saved feed's original endpoint and slot before recovery.");
         }
+        if (!entry.has("adjustment")) { return "legacy"; }
+        if (PnpInventoryApi.bool(entry, "hardwareComplete")) { return "stock-pending"; }
         String id = PnpInventoryApi.required(entry, "id");
         JsonObject operation = connection.request("GET", "operations/" + PnpInventoryApi.segment(id), null);
         if (!id.equals(PnpInventoryApi.required(operation, "id"))) {
@@ -381,63 +375,14 @@ public class PnpInventoryActuator extends ReferenceActuator {
                 "reconciled", "uncertain").contains(state) ? state : "unknown";
     }
 
-    public synchronized String resolveMachineId() throws Exception {
-        if (machineName.isEmpty()) {
-            return machineId;
-        }
-        String path = "machines?name=" + PnpInventoryApi.segment(machineName) + "&limit=200";
-        String first = path;
-        String found = null;
-        Set<String> cursors = new HashSet<>();
-        do {
-            JsonObject page = api().request("GET", path, null);
-            for (JsonElement element : PnpInventoryApi.items(page)) {
-                JsonObject machine = PnpInventoryApi.object(element, "items entry");
-                if (machineName.equals(PnpInventoryApi.required(machine, "name"))) {
-                    if (found != null) {
-                        throw new IOException("More than one backend machine has the name '" + machineName + "'. Use a unique name or a UUID.");
-                    }
-                    found = PnpInventoryApi.required(machine, "id");
-                }
-            }
-            JsonElement cursor = page.get("nextCursor");
-            if (cursor == null || cursor.isJsonNull()) {
-                break;
-            }
-            if (!cursors.add(PnpInventoryApi.required(page, "nextCursor"))) {
-                throw new IOException("Repeated machine lookup cursor.");
-            }
-            path = first + "&cursor=" + PnpInventoryApi.segment(PnpInventoryApi.required(page, "nextCursor"));
-        } while (true);
-        if (found == null) {
-            throw new IOException("No backend machine named '" + machineName + "'.");
-        }
-        if (!machineId.isEmpty() && !machineId.equals(found)) {
-            throw new IOException("Machine name and configured UUID refer to different machines. Configure one identity or matching values.");
-        }
-        return found;
-    }
+    /** Legacy XML fields remain readable but are never used in backend requests. */
+    public synchronized String resolveMachineId() { return ""; }
 
-    public synchronized void resetJobContext() {
+    public synchronized void resetJobContext() { setJobId(""); }
+
+    public synchronized void prepareJob(Job job) {
         setJobId("");
-    }
-
-    /** Job context comes from the executing processor, never from a manual actuator field. */
-    public synchronized void prepareJob(Job job) throws Exception {
-        if (job == null || job.getFile() == null) {
-            throw new IOException("Save the OpenPnP job before feeding so it has a stable backend job name.");
-        }
-        String actualName = job.getFile().getName().replaceFirst("(?i)(\\.job)?\\.xml$", "");
-        if (actualName.isEmpty()) {
-            throw new IOException("The OpenPnP job filename has no name.");
-        }
-        setJobName(actualName);
-        if (jobId.isEmpty()) {
-            selectJobByName();
-        }
-        else {
-            refreshJobContext();
-        }
+        jobName = job == null || job.getFile() == null ? "" : job.getFile().getName();
     }
 
     public String getJobId() { return jobId; }
@@ -451,10 +396,10 @@ public class PnpInventoryActuator extends ReferenceActuator {
     public String getSessionExpiresAt() { return sessionExpiresAt; }
     public String getJobName() { return jobName; }
     public void setJobName(String value) {
-        if (!jobName.equals(value.trim())) {
+        if (!jobName.equals(value)) {
             setJobId("");
         }
-        jobName = value.trim();
+        jobName = value;
     }
 
     private void clearConnectionContext() {
@@ -491,91 +436,12 @@ public class PnpInventoryActuator extends ReferenceActuator {
         setJobId("");
     }
 
-    /** The draft provides job discovery through snapshots, not an invented GET /jobs endpoint. */
     public synchronized void selectJobByName() throws Exception {
-        String resolvedMachineId = resolveMachineId();
-        if (jobName.isEmpty() || resolvedMachineId.isEmpty()) {
-            throw new IOException("Configure a backend machine name or UUID and use a saved OpenPnP job.");
-        }
-        setJobId("");
-        PnpInventoryApi api = api();
-        JsonObject body = new JsonObject();
-        JsonArray collections = new JsonArray();
-        collections.add(new com.google.gson.JsonPrimitive("jobs"));
-        body.add("collections", collections);
-        String snapshotId = UUID.randomUUID().toString();
-        body.addProperty("id", snapshotId);
-        // Store the immutable snapshot request before transmission, just like a feed intent.
-        Path intent = journal("job-lookup");
-        JsonObject snapshot = new JsonObject();
-        snapshot.addProperty("id", snapshotId);
-        snapshot.add("request", body);
-        persistIntent(intent, snapshot);
-        api.request("POST", "sync-snapshots", body);
-        String base = "sync-snapshots/" + snapshotId + "/items?limit=200";
-        String path = base;
-        String selectedId = null;
-        Set<String> cursors = new HashSet<>();
-        do {
-            JsonObject page = api.request("GET", path, null);
-            for (JsonElement item : PnpInventoryApi.items(page)) {
-                JsonObject row = PnpInventoryApi.object(item, "items entry");
-                JsonObject job = PnpInventoryApi.object(row.get("data"), "data");
-                if ("jobs".equals(PnpInventoryApi.required(row, "collection"))
-                        && jobName.equals(PnpInventoryApi.required(job, "name"))
-                        && resolvedMachineId.equals(PnpInventoryApi.required(job, "machineId"))
-                        && "running".equals(PnpInventoryApi.required(job, "state"))) {
-                    if (selectedId != null) {
-                        throw new IOException("More than one running job has this name on this machine. Use unique job names.");
-                    }
-                    selectedId = PnpInventoryApi.required(row, "resourceId");
-                }
-            }
-            JsonElement cursor = page.get("nextCursor");
-            if (cursor == null || cursor.isJsonNull()) {
-                break;
-            }
-            if (!cursors.add(PnpInventoryApi.required(page, "nextCursor"))) {
-                throw new IOException("Repeated job snapshot cursor.");
-            }
-            path = base + "&cursor=" + PnpInventoryApi.segment(PnpInventoryApi.required(page, "nextCursor"));
-        } while (true);
-        if (selectedId == null) {
-            throw new IOException("No running backend job named '" + jobName + "' exists on this machine.");
-        }
-        long revision = readJobAllocation(api, selectedId);
-        setJobId(selectedId);
-        setAllocationRevision(revision);
-        Files.deleteIfExists(intent);
-        Logger.info("PnPInventory executing job matched to backend; allocation revision {}", revision);
+        throw new IOException("Backend v0.15 has no jobs or allocations; OpenPnP owns job execution.");
     }
 
-    public synchronized void refreshJobContext() throws Exception {
-        if (jobId.isEmpty()) {
-            throw new IOException("The executing OpenPnP job has not been matched to a running backend job.");
-        }
-        setAllocationRevision(readJobAllocation(api(), jobId));
-    }
+    public synchronized void refreshJobContext() { /* Job state is local only. */ }
 
-    private long readJobAllocation(PnpInventoryApi api, String id) throws Exception {
-        String resolvedMachineId = resolveMachineId();
-        JsonObject job = api.request("GET", "jobs/" + PnpInventoryApi.segment(id), null);
-        if (!id.equals(PnpInventoryApi.required(job, "id"))
-                || !"running".equals(PnpInventoryApi.required(job, "state"))
-                || (!resolvedMachineId.isEmpty() && !resolvedMachineId.equals(PnpInventoryApi.required(job, "machineId")))
-                || (!jobName.isEmpty() && !jobName.equals(PnpInventoryApi.required(job, "name")))) {
-            throw new IOException("The selected backend job is not running or no longer matches this machine/name.");
-        }
-        JsonObject allocation = api.request("GET", "jobs/" + PnpInventoryApi.segment(id) + "/allocations", null);
-        if (!id.equals(PnpInventoryApi.required(allocation, "jobId"))) {
-            throw new IOException("The backend returned an allocation for another job.");
-        }
-        long revision = PnpInventoryApi.integer(allocation, "revision");
-        if (revision <= 0) {
-            throw PnpInventoryApi.invalid("revision");
-        }
-        return revision;
-    }
     public long getAllocationRevision() { return allocationRevision; }
     public void setAllocationRevision(long value) {
         positive(value);
@@ -628,12 +494,10 @@ public class PnpInventoryActuator extends ReferenceActuator {
             partId = PnpInventoryApi.required(container, "partId");
             revision = PnpInventoryApi.integer(assignment, "revision");
             pitchMm = PnpInventoryApi.number(assignment, "feedPitchMm");
-            if (!"confirmed".equals(PnpInventoryApi.required(assignment, "state"))
-                    || !assignment.has("appliedRevision") || assignment.get("appliedRevision").isJsonNull()
-                    || PnpInventoryApi.integer(assignment, "appliedRevision") != revision
+            if (!java.util.Arrays.asList("pending", "confirmed").contains(PnpInventoryApi.required(assignment, "state"))
                     || !"active".equals(PnpInventoryApi.required(container, "status"))
                     || revision <= 0 || !Double.isFinite(pitchMm) || pitchMm <= 0) {
-                throw new IOException("Slot needs an active container and a confirmed assignment with positive pitch.");
+                throw new IOException("Slot needs an active container and a supported assignment with positive pitch; backend verifies hardware configuration.");
             }
         }
     }
@@ -669,7 +533,7 @@ public class PnpInventoryActuator extends ReferenceActuator {
         return Files.exists(journal(caller));
     }
 
-    /** Retries replay the immutable journal, including its original assignment and job context. */
+    /** Retries inspect saved hardware outcomes and replay only the separate stock adjustment. */
     public synchronized void feed(String caller, int slot, Assignment assignment, boolean jobFeed) throws Exception {
         feed(caller, slot, assignment, jobFeed, 30000);
     }
@@ -687,8 +551,7 @@ public class PnpInventoryActuator extends ReferenceActuator {
             throw e;
         }
         catch (Exception e) {
-            Logger.warn("PnPInventory feed stopped for slot {} ({}); any saved request is retained for recovery",
-                    slot, e.getClass().getSimpleName());
+            Logger.warn("PnPInventory feed stopped for slot {} ({})", slot, e.getClass().getSimpleName());
             throw e;
         }
     }
@@ -697,80 +560,170 @@ public class PnpInventoryActuator extends ReferenceActuator {
             int completionTimeoutMilliseconds) throws Exception {
         positive(completionTimeoutMilliseconds);
         if (Files.exists(journal("bus-scan"))) {
-            throw new IOException("A bus scan is pending. Use Sync all slots in the actuator to finish it before feeding.");
+            throw new IOException("Slot " + slot + " cannot feed while a saved bus scan is pending. Use Sync all to finish the scan, then press Feed.");
         }
         Path file = journal(caller);
         PnpInventoryApi api = api();
+        boolean resumed = Files.exists(file);
         JsonObject entry;
-        if (Files.exists(file)) {
+        if (resumed) {
             entry = readIntent(file);
-            Logger.info("PnPInventory replaying saved feed for slot {}", slot);
             if (!api.getBaseAddress().equals(PnpInventoryApi.required(entry, "endpoint"))
                     || slot != PnpInventoryApi.integer(entry, "slot")) {
-                throw new IOException("A pending feed belongs to a different endpoint or slot. Restore the original configuration.");
+                throw new IOException("Restore the original endpoint and slot for the saved feed.");
+            }
+            if (!entry.has("adjustment")) {
+                throw new IOException("Legacy feed intent retained. Reconcile its hardware and stock outcome before migration; no command was resent.");
             }
         }
         else {
-            if (jobFeed && jobId.isEmpty()) {
-                throw new IOException("No backend job matches the executing OpenPnP job. Check its name and backend running state.");
+            // Read stock before motion, and save its separate adjustment before dispatch.
+            JsonObject adjustment;
+            try {
+                JsonObject inventory = api.request("GET", "containers/" + PnpInventoryApi.segment(assignment.containerId) + "/inventory", null);
+                adjustment = PnpInventoryStock.adjustment(inventory, assignment.containerId,
+                        assignment.partId, "OpenPnP slot feed " + slot);
             }
-            if (jobFeed) {
-                setAllocationRevision(readJobAllocation(api, jobId));
+            catch (IOException e) {
+                throw new IOException("Slot " + slot + " could not verify stock before feeding. No advance was requested. "
+                        + e.getMessage() + " Correct the problem and press Feed.", e);
             }
             JsonObject parameters = new JsonObject();
             parameters.addProperty("containerId", assignment.containerId);
             parameters.addProperty("expectedAssignmentRevision", assignment.revision);
             parameters.addProperty("quantity", 1);
-            if (jobFeed) {
-                parameters.addProperty("jobId", jobId);
-                parameters.addProperty("cycleId", UUID.randomUUID().toString());
-                parameters.addProperty("expectedAllocationRevision", allocationRevision);
-            }
-            JsonObject body = new JsonObject();
-            body.addProperty("type", "feeder.feed");
-            body.addProperty("feederId", assignment.feederId);
-            body.add("parameters", parameters);
+            JsonObject request = new JsonObject();
+            String id = UUID.randomUUID().toString();
+            request.addProperty("id", id);
+            request.addProperty("type", "feeder.feed");
+            request.addProperty("feederId", assignment.feederId);
+            request.add("parameters", parameters);
             entry = new JsonObject();
-            entry.addProperty("id", UUID.randomUUID().toString());
+            entry.addProperty("id", id);
             entry.addProperty("endpoint", api.getBaseAddress());
             entry.addProperty("slot", slot);
-            entry.add("request", body);
+            entry.add("request", request);
+            entry.add("adjustment", adjustment);
+            entry.addProperty("hardwareComplete", false);
             persistIntent(file, entry);
         }
-        String id = PnpInventoryApi.required(entry, "id");
-        String path = "operations/" + PnpInventoryApi.segment(id);
-        long deadline = System.nanoTime() + completionTimeoutMilliseconds * 1_000_000L;
-        // Immutable POST replay uses the same client-chosen ID, including for legacy saved intents.
-        JsonObject request = new JsonParser().parse(PnpInventoryApi.object(entry.get("request"), "saved request").toString()).getAsJsonObject();
-        request.addProperty("id", id);
-        JsonObject operation = api.request("POST", "operations", request);
-        String previousState = null;
-        while (true) {
-            if (!id.equals(PnpInventoryApi.required(operation, "id"))) {
-                throw new IOException("PnPInventory returned a different operation ID.");
+        if (!PnpInventoryApi.bool(entry, "hardwareComplete")) {
+            String id = PnpInventoryApi.required(entry, "id");
+            JsonObject request = PnpInventoryApi.object(entry.get("request"), "saved request");
+            // No backend restart-safe replay guarantee. Even 404 on recovery must stop, never resubmit.
+            JsonObject operation = resumed ? readFeedOperation(api, slot, id)
+                    : submitFeedOperation(api, file, entry, request, slot);
+            id = PnpInventoryApi.required(entry, "id");
+            long deadline = System.nanoTime() + completionTimeoutMilliseconds * 1_000_000L;
+            while (true) {
+                if (!id.equals(PnpInventoryApi.required(operation, "id"))) { throw new IOException("Operation ID mismatch."); }
+                PnpInventoryApi.validateFeedResult(operation, request);
+                String state = PnpInventoryApi.required(operation, "state");
+                if ("succeeded".equals(state)) { break; }
+                if (java.util.Arrays.asList("failed", "cancelled", "reconciled").contains(state)) {
+                    Files.delete(file);
+                    Logger.warn("PnPInventory slot {} operation {} ended as {}; saved request cleared", slot, id, state);
+                    throw new ResolvedFeedException("Slot " + slot + " feed ended as " + state + " (operation " + id
+                            + ")." + api.operationErrorCode(operation)
+                            + " Saved request cleared. Check the feeder and tape position, then press Feed to start a new operation.");
+                }
+                if (!java.util.Arrays.asList("queued", "dispatched", "running").contains(state)) {
+                    throw new IOException("Slot " + slot + " feed outcome is uncertain or unrecognized. Operation: " + id
+                            + "." + api.operationErrorCode(operation)
+                            + " Verify the tape position and resolve the operation in PnPInventory. Feed will check the saved operation.");
+                }
+                if (System.nanoTime() >= deadline) {
+                    throw new IOException("Slot " + slot + " feed is still " + state + " after the wait limit (operation "
+                            + id + "). Press Feed to check the saved operation without requesting another advance.");
+                }
+                Thread.sleep(pollIntervalMilliseconds);
+                operation = readFeedOperation(api, slot, id);
             }
-            String state = PnpInventoryApi.required(operation, "state");
-            if (!state.equals(previousState)) {
-                // Only known states are logged; untrusted backend strings are never logged.
-                Logger.info("PnPInventory slot {} operation {} state {}", slot,
-                        id.replaceAll("[^a-zA-Z0-9-]", "_").substring(0, Math.min(id.length(), 64)),
-                        java.util.Arrays.asList("queued", "dispatched", "running", "succeeded", "failed",
-                                "cancelled", "reconciled").contains(state) ? state : "unknown");
-                previousState = state;
+            entry.addProperty("hardwareComplete", true);
+            persistIntent(file, entry);
+            Logger.info("PnPInventory slot {} hardware completed; recording separate stock adjustment", slot);
+        }
+        try {
+            PnpInventoryStock.record(api, PnpInventoryApi.object(entry.get("adjustment"), "saved stock adjustment"));
+        }
+        catch (IOException e) {
+            throw new IOException("Slot " + slot + " advanced (operation " + PnpInventoryApi.required(entry, "id")
+                    + "), but the stock update could not be confirmed. " + e.getMessage()
+                    + " Check stock in PnPInventory, then press Feed to retry the saved stock update without advancing tape.", e);
+        }
+        // Caller acknowledges only after settling/vision; adjustment replay remains exactly-once.
+    }
+
+    public static final class ResolvedFeedException extends IOException {
+        ResolvedFeedException(String message) { super(message); }
+    }
+
+    private JsonObject submitFeedOperation(PnpInventoryApi api, Path file, JsonObject entry, JsonObject request, int slot)
+            throws Exception {
+        try {
+            return postOperation(api, file, entry, request);
+        }
+        catch (ResolvedFeedException e) {
+            throw e;
+        }
+        catch (PnpInventoryApi.HttpFailure e) {
+            if (e.status == 401 || e.status == 403) {
+                Files.delete(file);
+                throw new ResolvedFeedException("PnPInventory denied permission to start the feed for slot " + slot
+                        + " (HTTP " + e.status + "). "
+                        + (e.status == 401 ? "Log in from the actuator settings." : "Check the account's feed permissions.")
+                        + " Then press Feed to start a new operation.");
             }
-            if ("succeeded".equals(state)) {
-                return;
+            throw unconfirmedFeedSubmission(entry, slot, e);
+        }
+        catch (IOException e) {
+            throw unconfirmedFeedSubmission(entry, slot, e);
+        }
+    }
+
+    private IOException unconfirmedFeedSubmission(JsonObject entry, int slot, IOException cause) throws IOException {
+        return new IOException("Slot " + slot + " feed submission could not be confirmed (operation "
+                + PnpInventoryApi.required(entry, "id") + "). " + cause.getMessage()
+                + " Press Feed to check the saved operation before another advance.", cause);
+    }
+
+    private JsonObject readFeedOperation(PnpInventoryApi api, int slot, String id) throws Exception {
+        try {
+            return api.request("GET", "operations/" + PnpInventoryApi.segment(id), null);
+        }
+        catch (IOException e) {
+            if (e instanceof PnpInventoryApi.HttpFailure && ((PnpInventoryApi.HttpFailure) e).status == 404) {
+                throw new IOException("PnPInventory has no record of the saved feed for slot " + slot + " (operation "
+                        + id + "). The tape may have moved. Verify the outcome with the backend before trying another feed.", e);
             }
-            if (!("queued".equals(state) || "dispatched".equals(state) || "running".equals(state))) {
-                throw new IOException("PnPInventory operation " + id + " stopped or returned an unsupported state"
-                        + ". Resolve it in the backend; automatic feeding has stopped.");
-            }
-            if (System.nanoTime() >= deadline) {
-                throw new IOException("Timed out waiting for PnPInventory operation " + id
-                        + ". Retry reuses this operation; it does not request another feed.");
-            }
-            Thread.sleep(pollIntervalMilliseconds);
-            operation = api.request("GET", path, null);
+            throw new IOException("Could not check the saved feed for slot " + slot + " (operation " + id + "). "
+                    + e.getMessage() + " Press Feed to check again.", e);
+        }
+    }
+
+    private JsonObject postOperation(PnpInventoryApi api, Path file, JsonObject entry, JsonObject request)
+            throws Exception {
+        try {
+            return api.request("POST", "operations", request);
+        }
+        catch (PnpInventoryApi.HttpFailure e) {
+            if (!e.duplicateOperationId) { throw e; }
+        }
+
+        String previousId = PnpInventoryApi.required(entry, "id");
+        String newId = UUID.randomUUID().toString();
+        entry.addProperty("id", newId);
+        request.addProperty("id", newId);
+        persistIntent(file, entry);
+        Logger.info("PnPInventory operation {} rejected as a duplicate. Retrying once as {}", previousId, newId);
+        try {
+            return api.request("POST", "operations", request);
+        }
+        catch (PnpInventoryApi.HttpFailure e) {
+            if (!e.duplicateOperationId) { throw e; }
+            Files.delete(file);
+            throw new ResolvedFeedException("PnPInventory also rejected replacement operation " + newId
+                    + " as a duplicate UUID. Saved request cleared. Try the action again.");
         }
     }
 

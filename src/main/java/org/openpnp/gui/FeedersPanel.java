@@ -74,6 +74,9 @@ import org.openpnp.gui.tablemodel.FeedersTableModel;
 import org.openpnp.machine.reference.vision.AbstractPartAlignment;
 import org.openpnp.machine.reference.vision.ReferenceBottomVision;
 import org.openpnp.machine.reference.ReferenceFeeder;
+import org.openpnp.machine.pnpinventory.PnpInventoryPassiveFeeder;
+import org.openpnp.machine.pnpinventory.PnpInventorySlotFeeder;
+import org.openpnp.machine.pnpinventory.PnpInventoryConsumption;
 import org.openpnp.model.BoardLocation;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Configuration.TablesLinked;
@@ -297,10 +300,13 @@ public class FeedersPanel extends JPanel implements WizardContainer {
 
                     Feeder feeder = getSelection();
                     boolean inventorySlot = feeder instanceof org.openpnp.machine.pnpinventory.PnpInventorySlotFeeder;
-                    feedFeederAction.putValue(Action.SHORT_DESCRIPTION, inventorySlot
+                    boolean inventoryPassive = feeder instanceof PnpInventoryPassiveFeeder;
+                    feedFeederAction.putValue(Action.SHORT_DESCRIPTION, inventoryPassive
+                            ? "Prepare the strip/loose-part pickup location without consuming stock." : inventorySlot
                             ? "Test feed: advances this slot and consumes inventory without a job allocation."
                             : Translations.getString("FeedersPanel.Action.FeedFeeder.Description"));
-                    pickFeederAction.putValue(Action.SHORT_DESCRIPTION, inventorySlot
+                    pickFeederAction.putValue(Action.SHORT_DESCRIPTION, inventoryPassive
+                            ? "Pick one component and report consumption from the selected container." : inventorySlot
                             ? "Test pick: uses this slot's feed order without a job allocation."
                             : Translations.getString("FeedersPanel.Action.PickFeeder.Description"));
 
@@ -663,11 +669,15 @@ public class FeedersPanel extends JPanel implements WizardContainer {
         if (feeder.getPart() == null) {
             throw new Exception("Feeder "+feeder.getName()+" has no part.");
         }
-        // Simulate a "one feeder" job, prepare the feeder.
-        if (feeder.getJobPreparationLocation() != null) {
-            feeder.prepareForJob(true);
+        PnpInventorySlotFeeder slotFeeder = !forPick && feeder instanceof PnpInventorySlotFeeder
+                ? (PnpInventorySlotFeeder) feeder : null;
+        // A saved feed already has its preparation. Let it recover before moving the camera.
+        if (slotFeeder == null || !slotFeeder.hasUnfinishedFeed()) {
+            if (feeder.getJobPreparationLocation() != null) {
+                feeder.prepareForJob(true);
+            }
+            feeder.prepareForJob(false);
         }
-        feeder.prepareForJob(false);
 
         Nozzle nozzle = getCompatibleNozzleAndTip(feeder, true);
 
@@ -684,8 +694,8 @@ public class FeedersPanel extends JPanel implements WizardContainer {
         // Perform the feed.
         nozzle.moveToSafeZ();
         Configuration.get().getScripting().on("Feeder.BeforeFeed", globals);
-        if (!forPick && feeder instanceof org.openpnp.machine.pnpinventory.PnpInventorySlotFeeder) {
-            ((org.openpnp.machine.pnpinventory.PnpInventorySlotFeeder) feeder).feedForTest(nozzle);
+        if (slotFeeder != null) {
+            slotFeeder.feedForTest(nozzle);
         }
         else {
             feeder.feed(nozzle);
@@ -720,6 +730,9 @@ public class FeedersPanel extends JPanel implements WizardContainer {
         nozzle.prepareForPickAndPlaceArticulation(feeder.getPickLocation(), 
                 placementLocation);
 
+        PnpInventoryConsumption consumption = feeder instanceof PnpInventoryPassiveFeeder
+                ? ((PnpInventoryPassiveFeeder) feeder).getInventoryConsumption() : null;
+        if (consumption != null) { consumption.beforePick(null, null, null); }
         // Go to the pick location and pick.
         nozzle.moveToPickLocation(feeder);
         nozzle.pick(feeder.getPart(),feeder);
@@ -731,8 +744,13 @@ public class FeedersPanel extends JPanel implements WizardContainer {
         // Perform the vacuum check, if enabled.
         if (nozzle.isPartOnEnabled(Nozzle.PartOnStep.AfterPick)) {
             if(!nozzle.isPartOn()) {
+                if (consumption != null) { consumption.notPicked(); }
                 throw new JobProcessorException(nozzle, "No part detected.");
             }
+        }
+        if (consumption != null) {
+            consumption.picked();
+            consumption.flush();
         }
         // The part is now on the nozzle.
         MovableUtils.fireTargetedUserAction(nozzle);

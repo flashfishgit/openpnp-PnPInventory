@@ -19,12 +19,16 @@ class PnpInventoryApiTest {
     private int status = 200;
     private String body = "{}";
     private PnpInventoryApi api;
+    private String mediaType = "application/json";
+    private String retryAfter = "";
 
     @BeforeEach
     void setup() throws Exception {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/api/v1/", exchange -> {
             byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", mediaType);
+            exchange.getResponseHeaders().set("Retry-After", retryAfter);
             exchange.getResponseHeaders().set("Location", "http://127.0.0.1:1/private");
             exchange.sendResponseHeaders(status, status == 204 ? -1 : bytes.length);
             if (status != 204) {
@@ -54,6 +58,32 @@ class PnpInventoryApiTest {
             assertFalse(error.getMessage().contains("private-query"));
             assertNull(error.getCause());
         }
+    }
+
+    @Test
+    void problemDiagnosticsExposeOnlySafeCorrelationAndRetryDelay() {
+        status = 429;
+        mediaType = "application/problem+json; charset=utf-8";
+        retryAfter = "30";
+        body = "{\"status\":429,\"code\":\"VALIDATION_FAILED\","
+                + "\"requestId\":\"12345678-1234-1234-1234-123456789abc\","
+                + "\"detail\":\"secret-token secret-password\"}";
+        IOException error = assertThrows(IOException.class, () -> api.request("GET", "feeders", null));
+        assertTrue(error.getMessage().contains("VALIDATION_FAILED"));
+        assertTrue(error.getMessage().contains("12345678-1234-1234-1234-123456789abc"));
+        assertTrue(error.getMessage().contains("30 seconds"));
+        assertFalse(error.getMessage().contains("secret"));
+        body = "not-json secret-token";
+        assertTrue(assertThrows(IOException.class, () -> api.request("GET", "feeders", null))
+                .getMessage().contains("HTTP 429"));
+    }
+
+    @Test
+    void hardwareResultDoesNotRequireInventedStockEvidence() throws Exception {
+        JsonObject operation = new JsonParser().parse("{\"type\":\"feeder.feed\",\"state\":\"succeeded\",\"result\":{}}").getAsJsonObject();
+        PnpInventoryApi.validateFeedResult(operation, new JsonObject());
+        operation.addProperty("type", "bus.scan");
+        assertThrows(IOException.class, () -> PnpInventoryApi.validateFeedResult(operation, new JsonObject()));
     }
 
     @Test

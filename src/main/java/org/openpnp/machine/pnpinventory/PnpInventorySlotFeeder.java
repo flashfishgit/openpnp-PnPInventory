@@ -35,6 +35,7 @@ public class PnpInventorySlotFeeder extends PnpInventoryFeederAutoVision {
     private transient boolean manualFeedOnly;
     private transient boolean jobFeed;
     private transient boolean deferredPick;
+    private transient boolean postPickStarted;
     private transient boolean deferredJobFeed;
     private transient PnpInventoryActuator.Assignment deferredAssignment;
 
@@ -183,21 +184,15 @@ public class PnpInventorySlotFeeder extends PnpInventoryFeederAutoVision {
         PnpInventoryApi api = actuator.api();
         JsonObject backendPart = api.request("GET", "parts/" + PnpInventoryApi.segment(assignment.partId), null);
         String packageId = PnpInventoryApi.required(backendPart, "packageId");
-        String localPartId = assignment.partId;
-        String localPackageId = packageId;
-        String machineId = actuator.resolveMachineId();
-        if (!machineId.isEmpty()) {
-            JsonObject mappings = api.request("GET", "machines/"
-                    + PnpInventoryApi.segment(machineId) + "/mappings", null);
-            localPartId = sourceId(mappings, "part", assignment.partId);
-            localPackageId = sourceId(mappings, "package", packageId);
-        }
+        PnpInventoryMappings mappings = new PnpInventoryMappings(actuator);
+        String localPartId = mappings.localId("part", assignment.partId);
+        String localPackageId = mappings.localId("package", packageId);
         Part part = Configuration.get().getPart(localPartId);
         if (part == null || part.getPackage() == null
                 || Configuration.get().getPackage(localPackageId) == null
                 || !localPackageId.equals(part.getPackage().getId())) {
             throw new IOException("Create OpenPnP part '" + localPartId + "' with package '" + localPackageId
-                    + "' first, or correct the backend machine mappings. The current component was not changed.");
+                    + "' first, or restore the local PnPInventory ID mappings. The current component was not changed.");
         }
         return new ComponentSync(this, actuator, assignment, part, localPackageId);
     }
@@ -232,7 +227,7 @@ public class PnpInventorySlotFeeder extends PnpInventoryFeederAutoVision {
     public void preflight(Job job) throws Exception {
         PnpInventoryActuator actuator = requireActuator();
         if (deferredPick || actuator.hasPendingFeed(getId())) {
-            throw new IOException("An unfinished feed needs recovery before starting a job.");
+            throw new IOException("Slot " + slot + " has an unfinished feed. Use Feed in the Feeders tab before starting the job.");
         }
         checkedAssignment(actuator);
         actuator.prepareJob(job);
@@ -243,13 +238,9 @@ public class PnpInventorySlotFeeder extends PnpInventoryFeederAutoVision {
         return requireActuator().pendingFeedState(getId(), slot);
     }
 
-    public String jobStatus() {
-        PnpInventoryActuator actuator = getInventoryActuator();
-        return actuator == null || actuator.getJobId().isEmpty() ? "Job: not matched yet (matched automatically at job start)"
-                : "Last matched job: " + actuator.getJobName();
-    }
+    public String jobStatus() { return "Jobs remain local to OpenPnP; backend v0.15 has no job API."; }
 
-    private String sourceId(JsonObject mappings, String kind, String id) throws Exception {
+    static String sourceId(JsonObject mappings, String kind, String id) throws Exception {
         String source = null;
         for (JsonElement item : PnpInventoryApi.items(mappings)) {
             JsonObject mapping = PnpInventoryApi.object(item, "items entry");
@@ -294,10 +285,24 @@ public class PnpInventorySlotFeeder extends PnpInventoryFeederAutoVision {
         }
     }
 
-    /** Feeders-tab Feed advances once even in pick-before-feed mode; no job is required. */
+    public boolean hasUnfinishedFeed() throws Exception {
+        return deferredPick || requireActuator().hasPendingFeed(getId());
+    }
+
+    /** Feed starts an advance or finishes the existing advance before allowing another. */
     public void feedForTest(Nozzle nozzle) throws Exception {
-        if (deferredPick || (isFeedAfterPick() && requireActuator().hasPendingFeed(getId()))) {
-            throw new IOException("Resume or resolve the pending post-pick feed before testing another feed.");
+        if (deferredPick) {
+            if (!postPickStarted) {
+                throw new IOException("Slot " + slot + " has a prepared pick that has not reached post-pick feeding. "
+                        + "Check the nozzle and tape before continuing the pick.");
+            }
+            nozzle.getHead().moveToSafeZ();
+            try { completeDeferredFeed(); }
+            catch (Exception e) {
+                reportFeedFailure(e);
+                throw e;
+            }
+            return;
         }
         manualFeedOnly = true;
         try {
@@ -312,7 +317,7 @@ public class PnpInventorySlotFeeder extends PnpInventoryFeederAutoVision {
     public void feed(Nozzle nozzle) throws Exception {
         try { feedInternal(nozzle); }
         catch (Exception e) {
-            firePropertyChange("inventoryFailure", null, e.getMessage());
+            reportFeedFailure(e);
             throw e;
         }
     }
@@ -322,7 +327,7 @@ public class PnpInventorySlotFeeder extends PnpInventoryFeederAutoVision {
         nozzle.getHead().moveToSafeZ();
         if (isFeedAfterPick() && !manualFeedOnly) {
             if (actuator.hasPendingFeed(getId())) {
-                throw new IOException("A post-pick feed is pending. Use Resume pending feed before picking another component.");
+                throw new IOException("Slot " + slot + " has an unfinished feed. Use Feed before picking another component.");
             }
             if (deferredPick) {
                 throw new IOException("The previous pick has not completed its post-pick feed.");
@@ -333,40 +338,47 @@ public class PnpInventorySlotFeeder extends PnpInventoryFeederAutoVision {
             }
             assertCalibrated(true);
             deferredAssignment = assignment;
+            postPickStarted = false;
             deferredPick = true;
             deferredJobFeed = jobFeed;
             return;
         }
-        if (isMoveBeforeFeed()) {
+        boolean pending = actuator.hasPendingFeed(getId());
+        if (isMoveBeforeFeed() && !pending) {
             MovableUtils.moveToLocationAtSafeZ(nozzle, getPickLocation().derive(null, null, Double.NaN, null));
         }
-        PnpInventoryActuator.Assignment assignment = actuator.hasPendingFeed(getId()) ? null : checkedAssignment(actuator);
+        PnpInventoryActuator.Assignment assignment = pending ? null : checkedAssignment(actuator);
         actuator.feed(getId(), slot, assignment, jobFeed, feedCompletionTimeoutMilliseconds);
-        waitForFeed();
-        assertCalibrated(true);
+        try {
+            waitForFeed();
+            assertCalibrated(true);
+        }
+        catch (Exception e) {
+            throw new IOException("Slot " + slot + " advanced and stock was recorded, but settling or vision failed. "
+                    + e.getMessage() + " Correct the problem and press Feed to finish the saved feed.", e);
+        }
         actuator.acknowledgeFeed(getId());
         setFeedCount(getFeedCount() + 1);
+        firePropertyChange("inventoryFeedCompleted", false, true);
     }
 
     @Override
     public void postPick(Nozzle nozzle) throws Exception {
         if (isFeedAfterPick() && deferredPick) {
+            postPickStarted = true;
             nozzle.getHead().moveToSafeZ();
             try { completeDeferredFeed(); }
             catch (Exception e) {
-                firePropertyChange("inventoryFailure", null, e.getMessage());
+                reportFeedFailure(e);
                 throw e;
             }
         }
     }
 
-    /** Finish only the already prepared post-pick action; never initiate a feed from this button. */
-    public void resumePendingFeed() throws Exception {
-        PnpInventoryActuator actuator = requireActuator();
-        if (!isFeedAfterPick() || !actuator.hasPendingFeed(getId())) {
-            throw new IOException("There is no pending post-pick feed. For feed-before-pick mode, retry the original feed.");
-        }
-        completeDeferredFeed();
+    private void reportFeedFailure(Exception failure) {
+        String property = failure instanceof PnpInventoryActuator.ResolvedFeedException
+                ? "inventoryFeedCleared" : "inventoryFailure";
+        firePropertyChange(property, null, failure.getMessage());
     }
 
     private void completeDeferredFeed() throws Exception {
@@ -375,13 +387,22 @@ public class PnpInventorySlotFeeder extends PnpInventoryFeederAutoVision {
         if (assignment == null && !actuator.hasPendingFeed(getId())) {
             throw new IOException("There is no prepared post-pick feed.");
         }
-        actuator.feed(getId(), slot, assignment, deferredJobFeed, feedCompletionTimeoutMilliseconds);
+        try {
+            actuator.feed(getId(), slot, assignment, deferredJobFeed, feedCompletionTimeoutMilliseconds);
+        }
+        catch (PnpInventoryActuator.ResolvedFeedException e) {
+            deferredPick = false;
+            deferredAssignment = null;
+            resetCalibration();
+            throw e;
+        }
         waitForFeed();
         actuator.acknowledgeFeed(getId());
         deferredPick = false;
         deferredAssignment = null;
         setFeedCount(getFeedCount() + 1);
         resetCalibration();
+        firePropertyChange("inventoryFeedCompleted", false, true);
     }
 
     public void clearResolvedFeed() throws Exception {

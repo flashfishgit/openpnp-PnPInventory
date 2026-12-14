@@ -1,0 +1,1713 @@
+openapi: 3.0.3
+info:
+  title: PnPInventory public backend API — OpenPnP usage
+  version: 0.15.0
+  description: Client usage subset of System Architecture and Interfaces v0.15 Draft (2026-11-03), section
+    7. Covers the 20 method/path combinations currently used by this OpenPnP integration, not the entire
+    backend API. All calls target the public backend; no direct database access. Fields unsupported by
+    the reduced contract are excluded. API base remains /api/v1. For exact client sequencing, local mappings
+    and migration see PnPInventory_REST_API_Usage.md.
+servers:
+- url: http://127.0.0.1:8080/api/v1
+  description: Default local PUBLIC backend. Replace with your configured backend URL, including HTTPS
+    where deployed; never use the private database host/port.
+security:
+- bearerAuth: []
+tags:
+- name: Connection
+- name: Authentication
+- name: Catalog
+- name: Feeders
+- name: Inventory
+- name: Hardware
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      summary: Test the public backend connection
+      description: Called by Test connection without credentials. Backend health includes live bus connectivity,
+        unlike private service health.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        default:
+          $ref: '#/components/responses/Failure'
+      tags:
+      - Connection
+      security: []
+  /sessions:
+    post:
+      operationId: createSession
+      summary: Log in
+      description: Creates a session and returns the user bearer token once. OpenPnP never saves the password
+        or automatically retries an ambiguous login.
+      responses:
+        '201':
+          description: Created / command accepted. Hardware acceptance is not completion.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionCreated'
+          headers:
+            Location:
+              description: Public backend resource URI; never an internal database URL.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '400':
+          $ref: '#/components/responses/Failure'
+        '409':
+          $ref: '#/components/responses/Failure'
+        '422':
+          $ref: '#/components/responses/Failure'
+        '503':
+          $ref: '#/components/responses/Failure'
+        '504':
+          $ref: '#/components/responses/Failure'
+      tags:
+      - Authentication
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Login'
+  /sessions/{sessionId}:
+    parameters:
+    - name: sessionId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    delete:
+      operationId: deleteSessionById
+      summary: Log out
+      description: No If-Match required. Repeated logout has no additional effect; authentication/ownership
+        checks still apply.
+      responses:
+        '204':
+          description: Session revoked or already absent. No response body.
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+      tags:
+      - Authentication
+  /packages/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    get:
+      operationId: getPackageById
+      summary: Read package and ETag
+      description: Catalog sync reads by the UUID in its local mapping. Also used to recover an ambiguous
+        create/update. Part reads resolve container components.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Package'
+          headers:
+            ETag:
+              description: Opaque strong resource ETag, preserved verbatim including quotes.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      tags:
+      - Catalog
+    put:
+      operationId: replacePackageById
+      summary: Replace package
+      description: Existing record only; missing target is 404, never upsert. Send the exact GET ETag.
+        OpenPnP preserves backend-owned writable fields and does not rebase an uncertain request. Individual
+        catalog writes are not atomic as a group.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Package'
+          headers:
+            ETag:
+              description: Opaque strong resource ETag, preserved verbatim including quotes.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '400':
+          $ref: '#/components/responses/Failure'
+        '409':
+          $ref: '#/components/responses/Failure'
+        '422':
+          $ref: '#/components/responses/Failure'
+        '503':
+          $ref: '#/components/responses/Failure'
+        '504':
+          $ref: '#/components/responses/Failure'
+        '412':
+          $ref: '#/components/responses/PreconditionFailure'
+        '428':
+          $ref: '#/components/responses/PreconditionFailure'
+      tags:
+      - Catalog
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PackageReplace'
+      parameters:
+      - $ref: '#/components/parameters/IfMatch'
+  /packages:
+    post:
+      operationId: createPackage
+      summary: Create package
+      description: Sync catalog persists a client-generated UUID and body before POST. Duplicate creation
+        returns 409; there is no POST replay guarantee. Recover through GET and compare the saved fields.
+      responses:
+        '201':
+          description: Created / command accepted. Hardware acceptance is not completion.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Package'
+          headers:
+            ETag:
+              description: Opaque strong resource ETag, preserved verbatim including quotes.
+              schema:
+                type: string
+            Location:
+              description: Public backend resource URI; never an internal database URL.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '400':
+          $ref: '#/components/responses/Failure'
+        '409':
+          $ref: '#/components/responses/Failure'
+        '422':
+          $ref: '#/components/responses/Failure'
+        '503':
+          $ref: '#/components/responses/Failure'
+        '504':
+          $ref: '#/components/responses/Failure'
+      tags:
+      - Catalog
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PackageCreate'
+  /parts/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    get:
+      operationId: getPartById
+      summary: Read part and ETag
+      description: Catalog sync reads by the UUID in its local mapping. Also used to recover an ambiguous
+        create/update. Part reads resolve container components.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Part'
+          headers:
+            ETag:
+              description: Opaque strong resource ETag, preserved verbatim including quotes.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      tags:
+      - Catalog
+    put:
+      operationId: replacePartById
+      summary: Replace part
+      description: Existing record only; missing target is 404, never upsert. Send the exact GET ETag.
+        OpenPnP preserves backend-owned writable fields and does not rebase an uncertain request. Individual
+        catalog writes are not atomic as a group.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Part'
+          headers:
+            ETag:
+              description: Opaque strong resource ETag, preserved verbatim including quotes.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '400':
+          $ref: '#/components/responses/Failure'
+        '409':
+          $ref: '#/components/responses/Failure'
+        '422':
+          $ref: '#/components/responses/Failure'
+        '503':
+          $ref: '#/components/responses/Failure'
+        '504':
+          $ref: '#/components/responses/Failure'
+        '412':
+          $ref: '#/components/responses/PreconditionFailure'
+        '428':
+          $ref: '#/components/responses/PreconditionFailure'
+      tags:
+      - Catalog
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PartReplace'
+      parameters:
+      - $ref: '#/components/parameters/IfMatch'
+  /parts:
+    post:
+      operationId: createPart
+      summary: Create part
+      description: Sync catalog persists a client-generated UUID and body before POST. Duplicate creation
+        returns 409; there is no POST replay guarantee. Recover through GET and compare the saved fields.
+      responses:
+        '201':
+          description: Created / command accepted. Hardware acceptance is not completion.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Part'
+          headers:
+            ETag:
+              description: Opaque strong resource ETag, preserved verbatim including quotes.
+              schema:
+                type: string
+            Location:
+              description: Public backend resource URI; never an internal database URL.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '400':
+          $ref: '#/components/responses/Failure'
+        '409':
+          $ref: '#/components/responses/Failure'
+        '422':
+          $ref: '#/components/responses/Failure'
+        '503':
+          $ref: '#/components/responses/Failure'
+        '504':
+          $ref: '#/components/responses/Failure'
+      tags:
+      - Catalog
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PartCreate'
+  /feeders:
+    get:
+      operationId: getFeeders
+      summary: List stored feeder identities
+      description: Resolve slot and optional bus UUID or infer a single bus. Unpaginated. Stored online/address
+        fields are not live observations. No limit/cursor query is sent.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeederCollection'
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+      tags:
+      - Feeders
+      parameters:
+      - name: busId
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uuid
+    post:
+      operationId: createExternalFeeder
+      summary: Register an external feeder
+      description: Sync catalog registers linked strip/loose feeders with no bus/address. Public fbus
+        creation is forbidden; hardware registration belongs to backend discovery. No hardware motion
+        or material assignment is implied.
+      responses:
+        '201':
+          description: Created / command accepted. Hardware acceptance is not completion.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Feeder'
+          headers:
+            ETag:
+              description: Opaque strong resource ETag, preserved verbatim including quotes.
+              schema:
+                type: string
+            Location:
+              description: Public backend resource URI; never an internal database URL.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '400':
+          $ref: '#/components/responses/Failure'
+        '409':
+          $ref: '#/components/responses/Failure'
+        '422':
+          $ref: '#/components/responses/Failure'
+        '503':
+          $ref: '#/components/responses/Failure'
+        '504':
+          $ref: '#/components/responses/Failure'
+      tags:
+      - Feeders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExternalFeederCreate'
+  /feeders/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    get:
+      operationId: getFeederById
+      summary: Read feeder identity
+      description: Used after bus scans and to verify mapped external feeders. Changes to stored connection
+        observations are not promised by v0.15.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Feeder'
+          headers:
+            ETag:
+              description: Opaque strong resource ETag, preserved verbatim including quotes.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      tags:
+      - Feeders
+  /feeders/{id}/metadata:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    get:
+      operationId: getFeederMetadataById
+      summary: Read external feeder metadata
+      description: Read the complete writable metadata and its exact ETag before synchronization.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeederMetadata'
+          headers:
+            ETag:
+              description: Opaque strong resource ETag, preserved verbatim including quotes.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      tags:
+      - Feeders
+    put:
+      operationId: replaceFeederMetadataById
+      summary: Update external feeder metadata
+      description: Sync catalog updates name/enabled and preserves description/owner. Existing feeder
+        only; PUT never creates.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeederMetadata'
+          headers:
+            ETag:
+              description: Opaque strong resource ETag, preserved verbatim including quotes.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '400':
+          $ref: '#/components/responses/Failure'
+        '409':
+          $ref: '#/components/responses/Failure'
+        '422':
+          $ref: '#/components/responses/Failure'
+        '503':
+          $ref: '#/components/responses/Failure'
+        '504':
+          $ref: '#/components/responses/Failure'
+        '412':
+          $ref: '#/components/responses/PreconditionFailure'
+        '428':
+          $ref: '#/components/responses/PreconditionFailure'
+      tags:
+      - Feeders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FeederMetadataReplace'
+      parameters:
+      - $ref: '#/components/parameters/IfMatch'
+  /feeders/{id}/assignment:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    get:
+      operationId: getFeederAssignmentById
+      summary: Read the material assignment
+      description: Sync component and pre-feed validation. External assignments are confirmed; stored
+        F-Bus assignments may remain pending with appliedRevision null. Backend-local evidence must authorize
+        hardware for the exact desired revision. Assignment 404 means empty only during validated bulk
+        slot sync. Assignment ETags may be composite, such as "1:0".
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Assignment'
+          headers:
+            ETag:
+              description: Opaque strong resource ETag, preserved verbatim including quotes.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      tags:
+      - Feeders
+  /containers/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    get:
+      operationId: getContainerById
+      summary: Read the container part and active state
+      description: Used to resolve the selected component and reject inactive containers; this client
+        does not create or replace containers.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Container'
+          headers:
+            ETag:
+              description: Opaque strong resource ETag, preserved verbatim including quotes.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      tags:
+      - Inventory
+  /containers/{id}/inventory:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    get:
+      operationId: getContainerInventoryById
+      summary: Read stock before motion
+      description: Require matching container/part, confirmed confidence, available >= 1 and nonnegative
+        revision. This read reserves no stock; revision conflicts can still occur after physical removal.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Inventory'
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      tags:
+      - Inventory
+  /inventory-adjustments:
+    post:
+      operationId: createInventoryAdjustment
+      summary: Record one confirmed removal
+      description: Sent separately after successful slot hardware feed or verified passive pickup. Not
+        atomic with motion. Exact replay with the same ID/body debits once; changed content under the
+        same ID is a conflict. OpenPnP never silently replaces a stale expectedInventoryRevision. StockTracked
+        is metadata, not an exemption from adjustments.
+      responses:
+        '201':
+          description: Created / command accepted. Hardware acceptance is not completion.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InventoryAdjustment'
+          headers:
+            Location:
+              description: Public backend resource URI; never an internal database URL.
+              schema:
+                type: string
+        '200':
+          description: Exact replay of the retained adjustment; no second debit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InventoryAdjustment'
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '400':
+          $ref: '#/components/responses/Failure'
+        '409':
+          $ref: '#/components/responses/Failure'
+        '422':
+          $ref: '#/components/responses/Failure'
+        '503':
+          $ref: '#/components/responses/Failure'
+        '504':
+          $ref: '#/components/responses/Failure'
+      tags:
+      - Inventory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InventoryAdjustmentCreate'
+  /operations:
+    post:
+      operationId: createOperation
+      summary: Submit a hardware operation
+      description: Only feeder.feed and bus.scan are used by OpenPnP. Persist ID/body before transmission.
+        No jobId, cycleId, allocation revision, stock transaction, import.apply or operation.reconcile.
+        The backend must verify device and exact assignment revision before feeding. On uncertainty OpenPnP
+        never automatically re-POSTs; it reads the saved ID.
+        For an explicit pre-dispatch duplicate rejection, return HTTP 409 with application/problem+json,
+        numeric status 409 and code DUPLICATE_OPERATION_ID. OpenPnP saves a fresh UUID and retries once.
+      responses:
+        '201':
+          description: Created / command accepted. Hardware acceptance is not completion.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+          headers:
+            Location:
+              description: Public backend resource URI; never an internal database URL.
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '400':
+          $ref: '#/components/responses/Failure'
+        '409':
+          $ref: '#/components/responses/Failure'
+        '422':
+          $ref: '#/components/responses/Failure'
+        '503':
+          $ref: '#/components/responses/Failure'
+        '504':
+          $ref: '#/components/responses/Failure'
+      tags:
+      - Hardware
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OperationCreate'
+  /operations/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    get:
+      operationId: getOperationsById
+      summary: Read a specific hardware operation
+      description: Poll the original operation until succeeded or timeout/failure. 404 after restart does
+        not prove hardware never moved and must not trigger another feed. Hardware success does not assert
+        inventoryChanged/movementId/inventoryRevision. OpenPnP saves completion before issuing a separate
+        inventory adjustment.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        default:
+          $ref: '#/components/responses/Failure'
+        '401':
+          $ref: '#/components/responses/Failure'
+        '403':
+          $ref: '#/components/responses/Failure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      tags:
+      - Hardware
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: User token from POST /sessions. No database credentials.
+  parameters:
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 1
+      example: '"1"'
+      description: Exact opaque ETag from GET, including surrounding quotes; no silent revision rebase.
+  responses:
+    Failure:
+      description: Backend authorization, validation, conflict, rate-limit, unavailable-service or transport
+        failure. An unsuccessful response does not prove an earlier write or hardware action was rolled
+        back. Exact status depends on the backend.
+      headers:
+        Retry-After:
+          schema:
+            type: string
+          description: Optional delay/date on rate limiting.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Resource/retained operation not found. A missing hardware operation is an unknown outcome,
+        never permission to retransmit.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    PreconditionFailure:
+      description: '412: ETag mismatch; 428: required If-Match missing. Do not silently force a replacement.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    Health:
+      type: object
+      properties:
+        status:
+          type: string
+          enum:
+          - ok
+          - degraded
+        apiVersion:
+          type: string
+          enum:
+          - v1
+        database:
+          type: string
+          enum:
+          - connected
+          - unavailable
+        fbus:
+          type: string
+          enum:
+          - connected
+          - unavailable
+      required:
+      - status
+      - apiVersion
+      - database
+      - fbus
+    Login:
+      type: object
+      properties:
+        username:
+          type: string
+          minLength: 1
+        password:
+          type: string
+          minLength: 1
+          format: password
+          writeOnly: true
+      required:
+      - username
+      - password
+      additionalProperties: false
+    SessionCreated:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        userId:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+        revoked:
+          type: boolean
+        accessToken:
+          type: string
+          minLength: 1
+          description: Returned only by login. Treat as a secret; never log it.
+      required:
+      - id
+      - userId
+      - createdAt
+      - expiresAt
+      - revoked
+      - accessToken
+    PackageCreate:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+        description:
+          type: string
+        bodyWidthMm:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        bodyHeightMm:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        defaultFeedPitchMm:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          nullable: true
+      required:
+      - id
+      - name
+      - description
+      - bodyWidthMm
+      - bodyHeightMm
+      - defaultFeedPitchMm
+      additionalProperties: false
+    PackageReplace:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+        description:
+          type: string
+        bodyWidthMm:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        bodyHeightMm:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        defaultFeedPitchMm:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          nullable: true
+      required:
+      - name
+      - description
+      - bodyWidthMm
+      - bodyHeightMm
+      - defaultFeedPitchMm
+      additionalProperties: false
+    Package:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+        description:
+          type: string
+        bodyWidthMm:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        bodyHeightMm:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        defaultFeedPitchMm:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          nullable: true
+        id:
+          type: string
+          format: uuid
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+      required:
+      - name
+      - description
+      - bodyWidthMm
+      - bodyHeightMm
+      - defaultFeedPitchMm
+      - id
+      - revision
+    PartCreate:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        packageId:
+          type: string
+          format: uuid
+        ownerUserId:
+          type: string
+          format: uuid
+          nullable: true
+        name:
+          type: string
+          minLength: 1
+        notes:
+          type: string
+        defaultContainerKind:
+          type: string
+          enum:
+          - reel
+          - tray
+          - tube
+          - loose
+        manufacturerPartNumber:
+          type: string
+          nullable: true
+        heightMm:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        stockTracked:
+          type: boolean
+        lowStockThreshold:
+          type: integer
+          format: int64
+          minimum: 0
+      required:
+      - id
+      - packageId
+      - ownerUserId
+      - name
+      - notes
+      - defaultContainerKind
+      - manufacturerPartNumber
+      - heightMm
+      - stockTracked
+      - lowStockThreshold
+      additionalProperties: false
+    PartReplace:
+      type: object
+      properties:
+        packageId:
+          type: string
+          format: uuid
+        ownerUserId:
+          type: string
+          format: uuid
+          nullable: true
+        name:
+          type: string
+          minLength: 1
+        notes:
+          type: string
+        defaultContainerKind:
+          type: string
+          enum:
+          - reel
+          - tray
+          - tube
+          - loose
+        manufacturerPartNumber:
+          type: string
+          nullable: true
+        heightMm:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        stockTracked:
+          type: boolean
+        lowStockThreshold:
+          type: integer
+          format: int64
+          minimum: 0
+      required:
+      - packageId
+      - ownerUserId
+      - name
+      - notes
+      - defaultContainerKind
+      - manufacturerPartNumber
+      - heightMm
+      - stockTracked
+      - lowStockThreshold
+      additionalProperties: false
+    Part:
+      type: object
+      properties:
+        packageId:
+          type: string
+          format: uuid
+        ownerUserId:
+          type: string
+          format: uuid
+          nullable: true
+        name:
+          type: string
+          minLength: 1
+        notes:
+          type: string
+        defaultContainerKind:
+          type: string
+          enum:
+          - reel
+          - tray
+          - tube
+          - loose
+        manufacturerPartNumber:
+          type: string
+          nullable: true
+        heightMm:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        stockTracked:
+          type: boolean
+        lowStockThreshold:
+          type: integer
+          format: int64
+          minimum: 0
+        id:
+          type: string
+          format: uuid
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+      required:
+      - packageId
+      - ownerUserId
+      - name
+      - notes
+      - defaultContainerKind
+      - manufacturerPartNumber
+      - heightMm
+      - stockTracked
+      - lowStockThreshold
+      - id
+      - revision
+    ExternalFeederCreate:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+        kind:
+          type: string
+          enum:
+          - external
+        description:
+          type: string
+        busId:
+          type: string
+          format: uuid
+          nullable: true
+          enum:
+          - null
+        fbusAddress:
+          type: integer
+          nullable: true
+          enum:
+          - null
+      required:
+      - id
+      - name
+      - kind
+      - description
+      - busId
+      - fbusAddress
+      additionalProperties: false
+    Feeder:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+        kind:
+          type: string
+          enum:
+          - fbus
+          - external
+        hardwareUid:
+          type: string
+          nullable: true
+        commissioningState:
+          type: string
+          enum:
+          - pending
+          - ready
+          - not-required
+        busId:
+          type: string
+          format: uuid
+          nullable: true
+        fbusAddress:
+          type: integer
+          minimum: 0
+          maximum: 254
+          nullable: true
+        capabilities:
+          type: array
+          items:
+            type: string
+        online:
+          type: boolean
+        lastSeenAt:
+          type: string
+          format: date-time
+          nullable: true
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        description:
+          type: string
+        ownerUserId:
+          type: string
+          format: uuid
+          nullable: true
+        enabled:
+          type: boolean
+      required:
+      - id
+      - name
+      - kind
+      - hardwareUid
+      - commissioningState
+      - busId
+      - fbusAddress
+      - capabilities
+      - online
+      - lastSeenAt
+      - revision
+      - description
+      - ownerUserId
+      - enabled
+    FeederCollection:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Feeder'
+        nextCursor:
+          type: string
+          nullable: true
+          enum:
+          - null
+          description: Unpaginated v0.15 collection; always null.
+      required:
+      - items
+      - nextCursor
+    FeederMetadataReplace:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+        description:
+          type: string
+        ownerUserId:
+          type: string
+          format: uuid
+          nullable: true
+        enabled:
+          type: boolean
+      required:
+      - name
+      - description
+      - ownerUserId
+      - enabled
+      additionalProperties: false
+    FeederMetadata:
+      type: object
+      properties:
+        feederId:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+        description:
+          type: string
+        ownerUserId:
+          type: string
+          format: uuid
+          nullable: true
+        enabled:
+          type: boolean
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+      required:
+      - feederId
+      - name
+      - description
+      - ownerUserId
+      - enabled
+      - revision
+    Assignment:
+      type: object
+      properties:
+        feederId:
+          type: string
+          format: uuid
+        containerId:
+          type: string
+          format: uuid
+        feedPitchMm:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+        state:
+          type: string
+          enum:
+          - pending
+          - confirmed
+          - unsupported
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        appliedRevision:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+      required:
+      - feederId
+      - containerId
+      - feedPitchMm
+      - state
+      - revision
+      - appliedRevision
+    Container:
+      type: object
+      properties:
+        partId:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+        description:
+          type: string
+        kind:
+          type: string
+          enum:
+          - reel
+          - tray
+          - tube
+          - loose
+        location:
+          type: string
+        status:
+          type: string
+          enum:
+          - active
+          - blocked
+          - archived
+        ownerUserId:
+          type: string
+          format: uuid
+          nullable: true
+        minimumQuantity:
+          type: integer
+          format: int64
+          minimum: 0
+        feedPitchMm:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          nullable: true
+        id:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+      required:
+      - partId
+      - name
+      - description
+      - kind
+      - location
+      - status
+      - ownerUserId
+      - minimumQuantity
+      - feedPitchMm
+      - id
+      - createdAt
+      - revision
+    Inventory:
+      type: object
+      properties:
+        containerId:
+          type: string
+          format: uuid
+        partId:
+          type: string
+          format: uuid
+        onHand:
+          type: integer
+          format: int64
+          minimum: 0
+        reserved:
+          type: integer
+          format: int64
+          minimum: 0
+        available:
+          type: integer
+          format: int64
+          minimum: 0
+        confidence:
+          type: string
+          enum:
+          - confirmed
+          - uncertain
+        lowStock:
+          type: boolean
+        containerLowStock:
+          type: boolean
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+      required:
+      - containerId
+      - partId
+      - onHand
+      - reserved
+      - available
+      - confidence
+      - lowStock
+      - containerLowStock
+      - revision
+    InventoryAdjustmentCreate:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        containerId:
+          type: string
+          format: uuid
+        delta:
+          type: integer
+          format: int64
+          enum:
+          - -1
+          description: This client sends -1 per confirmed removal. The broader backend also permits other
+            nonzero signed adjustments.
+        reason:
+          type: string
+          minLength: 1
+        expectedInventoryRevision:
+          type: integer
+          format: int64
+          minimum: 0
+      required:
+      - id
+      - containerId
+      - delta
+      - reason
+      - expectedInventoryRevision
+      additionalProperties: false
+    InventoryAdjustment:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        containerId:
+          type: string
+          format: uuid
+        delta:
+          type: integer
+          format: int64
+          enum:
+          - -1
+        reason:
+          type: string
+          minLength: 1
+        expectedInventoryRevision:
+          type: integer
+          format: int64
+          minimum: 0
+        movementId:
+          type: string
+          format: uuid
+        inventoryRevision:
+          type: integer
+          format: int64
+          minimum: 1
+      required:
+      - id
+      - containerId
+      - delta
+      - reason
+      - expectedInventoryRevision
+      - movementId
+      - inventoryRevision
+    FeedOperationCreate:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum:
+          - feeder.feed
+        feederId:
+          type: string
+          format: uuid
+        parameters:
+          type: object
+          properties:
+            containerId:
+              type: string
+              format: uuid
+            expectedAssignmentRevision:
+              type: integer
+              format: int64
+              minimum: 1
+            quantity:
+              type: integer
+              enum:
+              - 1
+          required:
+          - containerId
+          - expectedAssignmentRevision
+          - quantity
+          additionalProperties: false
+      required:
+      - id
+      - type
+      - feederId
+      - parameters
+      additionalProperties: false
+    BusScanOperationCreate:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum:
+          - bus.scan
+        busId:
+          type: string
+          format: uuid
+        parameters:
+          type: object
+          properties: {}
+          required: []
+          additionalProperties: false
+      required:
+      - id
+      - type
+      - busId
+      - parameters
+      additionalProperties: false
+    OperationCreate:
+      oneOf:
+      - $ref: '#/components/schemas/FeedOperationCreate'
+      - $ref: '#/components/schemas/BusScanOperationCreate'
+      discriminator:
+        propertyName: type
+        mapping:
+          feeder.feed: '#/components/schemas/FeedOperationCreate'
+          bus.scan: '#/components/schemas/BusScanOperationCreate'
+    BusScanResult:
+      type: object
+      properties:
+        discoveredFeederIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          uniqueItems: true
+        offlineFeederIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          uniqueItems: true
+      required:
+      - discoveredFeederIds
+      - offlineFeederIds
+    Problem:
+      type: object
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 100
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+        requestId:
+          type: string
+        errors:
+          description: Backend validation extensions; shape is backend-defined.
+      required: []
+    Operation:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum:
+          - feeder.feed
+          - bus.scan
+        state:
+          type: string
+          description: The client waits on queued/dispatched/running and continues on succeeded.
+            A confirmed failed operation releases the saved local request so the user can start a
+            new attempt. Uncertain and unknown states retain the request for recovery.
+            The client also accepts cancelled/reconciled as terminal compatibility states.
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        result:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: 'Null until available. bus.scan returns BusScanResult. feeder.feed reports hardware
+            outcome only: the PDF defines no fixed result body and promises no stock movement fields.'
+        error:
+          type: object
+          properties:
+            type:
+              type: string
+            title:
+              type: string
+            status:
+              type: integer
+              minimum: 100
+              maximum: 599
+            detail:
+              type: string
+            instance:
+              type: string
+            code:
+              type: string
+            requestId:
+              type: string
+            errors:
+              description: Backend validation extensions; shape is backend-defined.
+          required: []
+          nullable: true
+      required:
+      - id
+      - type
+      - state
+      - revision
+      - createdAt
+      - updatedAt
+      - result
+      - error

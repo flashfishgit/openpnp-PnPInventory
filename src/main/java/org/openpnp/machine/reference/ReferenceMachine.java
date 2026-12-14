@@ -457,6 +457,8 @@ public class ReferenceMachine extends AbstractMachine {
         l.add(BambooFeederAutoVision.class);
         l.add(PnpInventoryFeederAutoVision.class);
         l.add(PnpInventorySlotFeeder.class);
+        l.add(org.openpnp.machine.pnpinventory.PnpInventoryStripFeeder.class);
+        l.add(org.openpnp.machine.pnpinventory.PnpInventoryAdvancedLoosePartFeeder.class);
         l.addAll(registeredFeederClasses);
         return l;
     }
